@@ -1,0 +1,511 @@
+import redis
+import std.net
+import std.process
+import std.sync
+import std.testing
+
+// Minimal in-process RESP2 server for deterministic end-to-end hiredis testing.
+fn read_line(conn: net.TcpConn, buf: Buf, pos: Array(Int)): String? {
+  while true {
+    i = pos[0]
+    while i + 1 < buf.size {
+      if buf[i] == 13 && buf[i + 1] == 10 {
+        line = buf.slice(pos[0], i).to_s()
+        pos[0] = i + 2
+        return line
+      }
+      i += 1
+    }
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        return nil
+      }
+    } else _ {
+      return nil
+    }
+  }
+  nil
+}
+
+fn read_exact_bytes(conn: net.TcpConn, buf: Buf, pos: Array(Int), need: Int): String? {
+  while buf.size - pos[0] < need + 2 {
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        return nil
+      }
+    } else _ {
+      return nil
+    }
+  }
+  s = buf.slice(pos[0], pos[0] + need).to_s()
+  pos[0] = pos[0] + need + 2
+  s
+}
+
+fn read_resp_cmd(conn: net.TcpConn, buf: Buf, pos: Array(Int)): Array(String)? {
+  header = read_line(conn, buf, pos)
+  if h = header {
+    if !h.starts_with("*") {
+      return nil
+    }
+    count = h.slice(1, h.size).to_i() ?? 0
+    args: Array(String) = []
+    for k in 0..count {
+      len_line = read_line(conn, buf, pos)
+      if ll = len_line {
+        n = ll.slice(1, ll.size).to_i() ?? 0
+        if s = read_exact_bytes(conn, buf, pos, n) {
+          args.push(s)
+        } else {
+          return nil
+        }
+      } else {
+        return nil
+      }
+    }
+    return args
+  }
+  nil
+}
+
+fn bulk(s: String): String {
+  "$${s.size}\r\n${s}\r\n"
+}
+
+fn serve_client(conn: net.TcpConn) {
+  defer conn.close()
+  kv = Hash(String, String).new()
+  hmap = Hash(String, Hash(String, String)).new()
+  lists = Hash(String, Array(String)).new()
+  sets = Hash(String, Array(String)).new()
+  buf = Buf.new()
+  pos = [0]
+
+  while true {
+    if args = read_resp_cmd(conn, buf, pos) {
+      if args.size == 0 {
+        break
+      }
+      cmd = args[0]
+      resp = ""
+      if cmd == "PING" {
+        resp = "+PONG\r\n"
+      } else if cmd == "AUTH" {
+        if args[1] == "secret" {
+          resp = "+OK\r\n"
+        } else {
+          resp = "-ERR invalid password\r\n"
+        }
+      } else if cmd == "SELECT" {
+        resp = "+OK\r\n"
+      } else if cmd == "SET" {
+        kv[args[1]] = args[2]
+        resp = "+OK\r\n"
+      } else if cmd == "SETEX" {
+        kv[args[1]] = args[3]
+        resp = "+OK\r\n"
+      } else if cmd == "GET" {
+        if v = kv.get(args[1]) {
+          resp = bulk(v)
+        } else {
+          resp = "$-1\r\n"
+        }
+      } else if cmd == "DEL" {
+        if kv.has(args[1]) {
+          kv.delete(args[1])
+          resp = ":1\r\n"
+        } else {
+          resp = ":0\r\n"
+        }
+      } else if cmd == "EXISTS" {
+        if kv.has(args[1]) {
+          resp = ":1\r\n"
+        } else {
+          resp = ":0\r\n"
+        }
+      } else if cmd == "INCR" {
+        cur = (kv.get(args[1]) ?? "0").to_i() ?? 0
+        nxt = cur + 1
+        kv[args[1]] = "${nxt}"
+        resp = ":${nxt}\r\n"
+      } else if cmd == "DECR" {
+        cur = (kv.get(args[1]) ?? "0").to_i() ?? 0
+        nxt = cur - 1
+        kv[args[1]] = "${nxt}"
+        resp = ":${nxt}\r\n"
+      } else if cmd == "EXPIRE" {
+        if kv.has(args[1]) {
+          resp = ":1\r\n"
+        } else {
+          resp = ":0\r\n"
+        }
+      } else if cmd == "TTL" {
+        if kv.has(args[1]) {
+          resp = ":60\r\n"
+        } else {
+          resp = ":-2\r\n"
+        }
+      } else if cmd == "HSET" {
+        h = hmap.get(args[1]) ?? Hash(String, String).new()
+        is_new = !h.has(args[2])
+        h[args[2]] = args[3]
+        hmap[args[1]] = h
+        if is_new {
+          resp = ":1\r\n"
+        } else {
+          resp = ":0\r\n"
+        }
+      } else if cmd == "HGET" {
+        if h = hmap.get(args[1]) {
+          if v = h.get(args[2]) {
+            resp = bulk(v)
+          } else {
+            resp = "$-1\r\n"
+          }
+        } else {
+          resp = "$-1\r\n"
+        }
+      } else if cmd == "HDEL" {
+        if h = hmap.get(args[1]) {
+          if h.has(args[2]) {
+            h.delete(args[2])
+            resp = ":1\r\n"
+          } else {
+            resp = ":0\r\n"
+          }
+        } else {
+          resp = ":0\r\n"
+        }
+      } else if cmd == "HGETALL" {
+        if h = hmap.get(args[1]) {
+          keys = h.keys()
+          sb = Buf.new()
+          sb.push_str("*${keys.size * 2}\r\n")
+          for k in keys {
+            sb.push_str(bulk(k))
+            sb.push_str(bulk(h.get(k) ?? ""))
+          }
+          resp = sb.to_s()
+        } else {
+          resp = "*0\r\n"
+        }
+      } else if cmd == "LPUSH" {
+        arr = lists.get(args[1]) ?? []
+        nxt: Array(String) = [args[2]]
+        for x in arr {
+          nxt.push(x)
+        }
+        lists[args[1]] = nxt
+        resp = ":${nxt.size}\r\n"
+      } else if cmd == "RPUSH" {
+        arr = lists.get(args[1]) ?? []
+        arr.push(args[2])
+        lists[args[1]] = arr
+        resp = ":${arr.size}\r\n"
+      } else if cmd == "LPOP" {
+        if arr = lists.get(args[1]) {
+          if arr.size > 0 {
+            v = arr[0]
+            rest: Array(String) = []
+            for i in 1..arr.size {
+              rest.push(arr[i])
+            }
+            lists[args[1]] = rest
+            resp = bulk(v)
+          } else {
+            resp = "$-1\r\n"
+          }
+        } else {
+          resp = "$-1\r\n"
+        }
+      } else if cmd == "RPOP" {
+        if arr = lists.get(args[1]) {
+          if arr.size > 0 {
+            v = arr[arr.size - 1]
+            rest: Array(String) = []
+            for i in 0..(arr.size - 1) {
+              rest.push(arr[i])
+            }
+            lists[args[1]] = rest
+            resp = bulk(v)
+          } else {
+            resp = "$-1\r\n"
+          }
+        } else {
+          resp = "$-1\r\n"
+        }
+      } else if cmd == "LRANGE" {
+        if arr = lists.get(args[1]) {
+          sb = Buf.new()
+          sb.push_str("*${arr.size}\r\n")
+          for x in arr {
+            sb.push_str(bulk(x))
+          }
+          resp = sb.to_s()
+        } else {
+          resp = "*0\r\n"
+        }
+      } else if cmd == "SADD" {
+        arr = sets.get(args[1]) ?? []
+        found = false
+        for x in arr {
+          if x == args[2] {
+            found = true
+          }
+        }
+        if !found {
+          arr.push(args[2])
+          sets[args[1]] = arr
+          resp = ":1\r\n"
+        } else {
+          resp = ":0\r\n"
+        }
+      } else if cmd == "SREM" {
+        arr = sets.get(args[1]) ?? []
+        nxt: Array(String) = []
+        removed = 0
+        for x in arr {
+          if x == args[2] {
+            removed = 1
+          } else {
+            nxt.push(x)
+          }
+        }
+        sets[args[1]] = nxt
+        resp = ":${removed}\r\n"
+      } else if cmd == "SMEMBERS" {
+        arr = sets.get(args[1]) ?? []
+        sb = Buf.new()
+        sb.push_str("*${arr.size}\r\n")
+        for x in arr {
+          sb.push_str(bulk(x))
+        }
+        resp = sb.to_s()
+      } else if cmd == "PUBLISH" {
+        resp = ":1\r\n"
+      } else if cmd == "DROP" {
+        break
+      } else {
+        resp = "-ERR unknown command '${cmd}'\r\n"
+      }
+      _ = conn.write(resp)
+    } else {
+      break
+    }
+  }
+}
+
+fn is_ok(r: Void | redis.RedisError): Bool {
+  switch r {
+    case redis.RedisError { false }
+    else { true }
+  }
+}
+
+fn err_msg(r: Void | redis.RedisError): String {
+  switch r {
+    case e: redis.RedisError { e.message() }
+    else { "" }
+  }
+}
+
+fn main {
+  t = testing.Test.new()
+  port_ch = sync.Channel(Int).new(1)
+  server = spawn {
+    if listener = net.TcpListener.listen("127.0.0.1", 0) {
+      port_ch.send(listener.port())
+      for idx in 0..3 {
+        if conn = listener.accept() {
+          serve_client(conn)
+        }
+      }
+      listener.close()
+    } else _ {
+      port_ch.send(0)
+    }
+    0
+  }
+  port = port_ch.recv() ?? 0
+  if port > 0 {
+
+    t.test("connect, ping, auth, select, strings, counters, ttl", () {
+      if c = redis.connect("127.0.0.1", port, 2000) {
+        defer c.close()
+        t.check(!c.is_closed(), "not closed")
+        t.check(is_ok(c.set_timeout(2000)), "set_timeout ok")
+        t.check(err_msg(c.set_timeout(-1)).contains("invalid timeout"), "set_timeout invalid")
+        t.check((c.ping() ?? "") == "PONG", "ping")
+        t.check(is_ok(c.auth("secret")), "auth ok")
+        t.check(err_msg(c.auth("wrong")).contains("invalid password"), "auth error msg")
+        t.check(is_ok(c.select(0)), "select ok")
+        t.check(is_ok(c.set("k1", "hello")), "set")
+        t.check((c.get("k1") ?? "") == "hello", "get hit")
+        t.check((c.get("missing") ?? "MISS") == "MISS", "get miss")
+        t.check(is_ok(c.set_ex("k2", 30, "v2")), "set_ex")
+        t.check((c.exists("k2") ?? false), "exists true")
+        t.check(!(c.exists("nope") ?? true), "exists false")
+        t.check((c.expire("k2", 60) ?? false), "expire")
+        t.check((c.ttl("k2") ?? 0) == 60, "ttl")
+        t.check((c.incr("cnt") ?? 0) == 1, "incr 1")
+        t.check((c.incr("cnt") ?? 0) == 2, "incr 2")
+        t.check((c.decr("cnt") ?? 0) == 1, "decr 1")
+        t.check((c.del("k1") ?? 0) == 1, "del 1")
+        t.check((c.del("k1") ?? 1) == 0, "del 0")
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    t.test("hashes, lists, sets, pubsub, pipeline, and Reply helpers", () {
+      if c = redis.connect("127.0.0.1", port, 0) {
+        defer c.close()
+        t.check((c.hset("user:1", "name", "Ada") ?? 0) == 1, "hset")
+        t.check((c.hget("user:1", "name") ?? "") == "Ada", "hget")
+        t.check((c.hget("user:1", "missing") ?? "MISS") == "MISS", "hget miss")
+        if hm = c.hgetall("user:1") {
+          t.check((hm.get("name") ?? "") == "Ada", "hgetall")
+        } else _ {
+          t.check(false, "hgetall failed")
+        }
+        t.check((c.hdel("user:1", "name") ?? 0) == 1, "hdel")
+
+        t.check((c.lpush("q", "b") ?? 0) == 1, "lpush 1")
+        t.check((c.lpush("q", "a") ?? 0) == 2, "lpush 2")
+        t.check((c.rpush("q", "c") ?? 0) == 3, "rpush 3")
+        if lr = c.lrange("q", 0, -1) {
+          t.check(lr.size == 3 && lr[0] == "a" && lr[2] == "c", "lrange")
+        } else _ {
+          t.check(false, "lrange failed")
+        }
+        t.check((c.lpop("q") ?? "") == "a", "lpop")
+        t.check((c.rpop("q") ?? "") == "c", "rpop")
+
+        t.check((c.sadd("tags", "avant") ?? 0) == 1, "sadd")
+        if sm = c.smembers("tags") {
+          t.check(sm.size == 1 && sm[0] == "avant", "smembers")
+        } else _ {
+          t.check(false, "smembers failed")
+        }
+        t.check((c.srem("tags", "avant") ?? 0) == 1, "srem")
+        t.check((c.publish("events", "hi") ?? 0) == 1, "publish")
+
+        if reps = c.pipeline([["SET", "p1", "v1"], ["GET", "p1"], ["GET", "nope"], ["INCR", "pc"], ["SMEMBERS", "tags"]]) {
+          t.check(reps.size == 5, "pipeline size")
+          t.check((reps[0].as_string() ?? "") == "OK", "status as_string")
+          t.check((reps[0].as_int() ?? -99) == -99, "status as_int nil")
+          if _ = reps[0].as_array() {
+            t.check(false, "status as_array should be nil")
+          } else {
+            t.check(true, "status as_array nil")
+          }
+          t.check((reps[1].as_string() ?? "") == "v1", "str as_string")
+          t.check(reps[2].is_nil(), "nil is_nil")
+          t.check((reps[2].as_string() ?? "NIL") == "NIL", "nil as_string nil")
+          t.check((reps[3].as_int() ?? 0) == 1, "int as_int")
+          t.check((reps[4].as_array()?.size ?? -1) == 0, "array as_array")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        empty_cmd: Array(String) = []
+        if _ = c.command(empty_cmd) {
+          t.check(false, "empty command must error")
+        } else e {
+          t.check(e.message() == "empty command", "empty command msg")
+        }
+        bad_pipe: Array(Array(String)) = [empty_cmd]
+        if _ = c.pipeline(bad_pipe) {
+          t.check(false, "empty pipeline cmd must error")
+        } else e {
+          t.check(e.message() == "empty command in pipeline", "empty pipeline msg")
+        }
+        if _ = c.command(["NO_SUCH_CMD"]) {
+          t.check(false, "unknown cmd must error")
+        } else e {
+          t.check(e.message().contains("unknown command"), "unknown cmd msg")
+        }
+        if _ = c.pipeline([["PING"], ["NO_SUCH_CMD"]]) {
+          t.check(false, "pipeline error must fail")
+        } else e {
+          t.check(e.message().contains("unknown command"), "pipeline error msg")
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    t.test("disconnect, closed handle, connect failure, and unix connect failure", () {
+      if c = redis.connect("127.0.0.1", port, 2000) {
+        if _ = c.command(["DROP"]) {
+          t.check(false, "drop command should fail")
+        } else _ {
+          t.check(true, "drop command failed")
+        }
+        if _ = c.pipeline([["PING"]]) {
+          t.check(false, "pipeline on dropped conn should fail")
+        } else _ {
+          t.check(true, "pipeline on dropped conn failed")
+        }
+        c.close()
+        c.close()
+        t.check(c.is_closed(), "is_closed true")
+        t.check(err_msg(c.set_timeout(100)) == "connection closed", "set_timeout closed msg")
+        if _ = c.command(["PING"]) {
+          t.check(false, "command on closed")
+        } else e {
+          t.check(e.message() == "connection closed", "command closed msg")
+        }
+        if _ = c.pipeline([["PING"]]) {
+          t.check(false, "pipeline on closed")
+        } else e {
+          t.check(e.message() == "connection closed", "pipeline closed msg")
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      if _ = redis.connect("127.0.0.1", 1, 500) {
+        t.check(false, "connect refused expected")
+      } else e {
+        t.check(e.message().size > 0 && "${e}".size > 0, "connect error msg")
+      }
+      if _ = redis.connect_unix("/tmp/avant_redis_nonexistent.sock", 500) {
+        t.check(false, "unix connect refused expected")
+      } else e {
+        t.check(e.message().size > 0, "unix connect error msg")
+      }
+
+      // Exercise connect_unix success path via a real AF_UNIX loopback server
+      sock_path = "/tmp/avant_redis_test_${process.pid()}.sock"
+      _ = process.run("rm", ["-f", sock_path])
+      ux = spawn {
+        _ = process.run("python3", ["-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); c,_=s.accept(); c.recv(64); c.sendall(b'+PONG\\r\\n'); c.close(); s.close()", sock_path])
+        0
+      }
+      ok_ux = false
+      for attempt in 0..40 {
+        if uc = redis.connect_unix(sock_path, 500) {
+          defer uc.close()
+          if (uc.ping() ?? "") == "PONG" {
+            ok_ux = true
+          }
+          break
+        } else _ {
+          _ = process.run("sleep", ["0.02"])
+        }
+      }
+      _ = ux.join()
+      _ = process.run("rm", ["-f", sock_path])
+      t.check(ok_ux, "unix connect and ping ok")
+      nil
+    })
+
+  } else {
+    t.check(false, "server failed to bind")
+  }
+  _ = server.join()
+  t.finish()
+}

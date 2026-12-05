@@ -1,0 +1,11 @@
+[package]
+name = "redis"
+version = "0.1.0"
+
+[c]
+sources = ["c/avant_redis_shim.c"]
+pkg = ["hiredis"]
+
+[coverage]
+include = ["."]
+exclude = ["tests"]
