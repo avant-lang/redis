@@ -1,4 +1,5 @@
 import redis
+import std.fs
 import std.net
 import std.process
 import std.sync
@@ -283,6 +284,22 @@ fn serve_client(conn: net.TcpConn) {
         resp = sb.to_s()
       } else if cmd == "PUBLISH" {
         resp = ":1\r\n"
+      } else if cmd == "HELLO" {
+        resp = "%2\r\n+server\r\n+valkey\r\n+proto\r\n:3\r\n"
+      } else if cmd == "RESP3_DOUBLE" {
+        resp = ",3.25\r\n"
+      } else if cmd == "RESP3_BOOL_T" {
+        resp = "#t\r\n"
+      } else if cmd == "RESP3_BOOL_F" {
+        resp = "#f\r\n"
+      } else if cmd == "RESP3_SET" {
+        resp = "~2\r\n+a\r\n+b\r\n"
+      } else if cmd == "RESP3_VERB" {
+        resp = "=9\r\ntxt:hello\r\n"
+      } else if cmd == "RESP3_BIG" {
+        resp = "(123456789012345678901234567890\r\n"
+      } else if cmd == "RESP3_PUSH" {
+        resp = ">2\r\n+message\r\n+hi\r\n"
       } else if cmd == "DROP" {
         break
       } else {
@@ -315,7 +332,7 @@ fn main {
   server = spawn {
     if listener = net.TcpListener.listen("127.0.0.1", 0) {
       port_ch.send(listener.port())
-      for idx in 0..3 {
+      for idx in 0..4 {
         if conn = listener.accept() {
           serve_client(conn)
         }
@@ -500,6 +517,327 @@ fn main {
       _ = ux.join()
       _ = process.run("rm", ["-f", sock_path])
       t.check(ok_ux, "unix connect and ping ok")
+      nil
+    })
+
+    t.test("RESP3 types: map, double, bool, set, verbatim, bignum, push", () {
+      if c = redis.connect("127.0.0.1", port, 2000) {
+        defer c.close()
+        if r = c.hello(3) {
+          if _ = r.as_float() {
+            t.check(false, "map as_float nil")
+          } else {
+            t.check(true, "map as_float nil")
+          }
+          if _ = r.as_bool() {
+            t.check(false, "map as_bool nil")
+          } else {
+            t.check(true, "map as_bool nil")
+          }
+          if m = r.as_map() {
+            t.check((m.get("server")?.as_string() ?? "") == "valkey", "hello server")
+            t.check((m.get("proto")?.as_int() ?? 0) == 3, "hello proto")
+          } else {
+            t.check(false, "hello must be map")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+        if r = c.command(["RESP3_DOUBLE"]) {
+          t.check((r.as_float() ?? 0.0) == 3.25, "resp3 double")
+          if _ = r.as_map() {
+            t.check(false, "double as_map nil")
+          } else {
+            t.check(true, "double as_map nil")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+        if r = c.command(["RESP3_BOOL_T"]) {
+          t.check((r.as_bool() ?? false) == true, "resp3 bool true")
+        } else e {
+          t.check(false, e.message())
+        }
+        if r = c.command(["RESP3_BOOL_F"]) {
+          t.check((r.as_bool() ?? true) == false, "resp3 bool false")
+        } else e {
+          t.check(false, e.message())
+        }
+        if r = c.command(["RESP3_SET"]) {
+          if arr = r.as_array() {
+            t.check(arr.size == 2 && (arr[0].as_string() ?? "") == "a", "resp3 set")
+          } else {
+            t.check(false, "set as_array")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+        if r = c.command(["RESP3_VERB"]) {
+          t.check((r.as_string() ?? "") == "hello", "resp3 verbatim")
+        } else e {
+          t.check(false, e.message())
+        }
+        if r = c.command(["RESP3_BIG"]) {
+          t.check((r.as_string() ?? "") == "123456789012345678901234567890", "resp3 bignum")
+        } else e {
+          t.check(false, e.message())
+        }
+        if r = c.command(["RESP3_PUSH"]) {
+          if arr = r.as_array() {
+            t.check(arr.size == 2 && (arr[1].as_string() ?? "") == "hi", "resp3 push")
+          } else {
+            t.check(false, "push as_array")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    t.test("ClusterClient multi-node slot routing, pipeline, and error paths", () {
+      t.check(redis.slot_for_key("foo") == 12182, "slot_for_key foo")
+      t.check(redis.slot_for_key("{user1}:profile") == redis.slot_for_key("{user1}:settings"), "hash tag same slot")
+
+      // Spin up 2 multi-threaded mock cluster nodes (slots 0..8191 on A, 8192..16383 on B)
+      ports_file = "/tmp/avant_valkey_cluster_${process.pid()}.ports"
+      _ = process.run("rm", ["-f", ports_file])
+      py_cluster = """
+import socket, sys, threading
+
+ports_file = sys.argv[1]
+la = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+la.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+la.bind(("127.0.0.1", 0))
+la.listen(16)
+port_a = la.getsockname()[1]
+
+lb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+lb.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+lb.bind(("127.0.0.1", 0))
+lb.listen(16)
+port_b = lb.getsockname()[1]
+
+slots_reply = (
+    f"*2\\r\\n"
+    f"*3\\r\\n:0\\r\\n:8191\\r\\n*2\\r\\n$9\\r\\n127.0.0.1\\r\\n:{port_a}\\r\\n"
+    f"*3\\r\\n:8192\\r\\n:16383\\r\\n*2\\r\\n$9\\r\\n127.0.0.1\\r\\n:{port_b}\\r\\n"
+).encode()
+
+stop_evt = threading.Event()
+fail_slots = {"flag": False}
+
+def read_cmd(f):
+    line = f.readline()
+    if not line or not line.startswith(b"*"):
+        return None
+    n = int(line[1:].strip())
+    args = []
+    for _ in range(n):
+        ll = f.readline()
+        if not ll:
+            return None
+        sz = int(ll[1:].strip())
+        data = f.read(sz)
+        f.read(2)
+        args.append(data.decode("utf-8", "replace"))
+    return args
+
+def handle(conn, tag, kv):
+    try:
+        f = conn.makefile("rb")
+        while not stop_evt.is_set():
+            args = read_cmd(f)
+            if not args:
+                break
+            cmd = args[0].upper()
+            if cmd == "CLUSTER":
+                resp = b"-ERR cluster slots disabled\\r\\n" if fail_slots["flag"] else slots_reply
+            elif cmd == "FAIL_SLOTS":
+                fail_slots["flag"] = True
+                resp = b"+OK\\r\\n"
+            elif cmd == "SHUTDOWN_MOCK":
+                resp = b"+OK\\r\\n"
+                conn.sendall(resp)
+                stop_evt.set()
+                break
+            elif cmd == "SET":
+                kv[args[1]] = f"{tag}:{args[2]}"
+                resp = b"+OK\\r\\n"
+            elif cmd == "GET":
+                if args[1] in kv:
+                    v = kv[args[1]].encode()
+                    resp = ("$" + str(len(v)) + "\\r\\n").encode() + v + b"\\r\\n"
+                else:
+                    resp = b"$-1\\r\\n"
+            elif cmd == "INCR":
+                cur = int(kv.get(args[1], "0"))
+                cur += 1
+                kv[args[1]] = str(cur)
+                resp = f":{cur}\\r\\n".encode()
+            elif cmd == "DEL":
+                if args[1] in kv:
+                    del kv[args[1]]
+                    resp = b":1\\r\\n"
+                else:
+                    resp = b":0\\r\\n"
+            elif cmd == "DROP":
+                break
+            else:
+                resp = b"-ERR unknown cluster cmd\\r\\n"
+            conn.sendall(resp)
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def accept_loop(sock, tag, kv):
+    sock.settimeout(0.2)
+    while not stop_evt.is_set():
+        try:
+            c, _ = sock.accept()
+            threading.Thread(target=handle, args=(c, tag, kv), daemon=True).start()
+        except socket.timeout:
+            continue
+        except Exception:
+            break
+
+kv_a, kv_b = {}, {}
+ta = threading.Thread(target=accept_loop, args=(la, "A", kv_a), daemon=True)
+tb = threading.Thread(target=accept_loop, args=(lb, "B", kv_b), daemon=True)
+ta.start()
+tb.start()
+
+with open(ports_file, "w") as pf:
+    pf.write(f"{port_a} {port_b}\\n")
+
+stop_evt.wait(15.0)
+la.close()
+lb.close()
+"""
+      cluster_proc = spawn {
+        _ = process.run("python3", ["-c", py_cluster, ports_file])
+        0
+      }
+
+      port_a = 0
+      port_b = 0
+      for attempt in 0..60 {
+        if content = fs.read(ports_file) {
+          parts = content.strip().split(" ")
+          if parts.size == 2 {
+            port_a = parts[0].to_i() ?? 0
+            port_b = parts[1].to_i() ?? 0
+            if port_a > 0 && port_b > 0 {
+              break
+            }
+          }
+        } else _ { }
+        _ = process.run("sleep", ["0.02"])
+      }
+
+      if port_a > 0 && port_b > 0 {
+        if cc = redis.connect_cluster("127.0.0.1:${port_a}", 2000) {
+          t.check(!cc.is_closed(), "cluster not closed")
+          t.check(is_ok(cc.set_timeout(2000)), "cluster set_timeout ok")
+          t.check(err_msg(cc.set_timeout(-1)).contains("invalid timeout"), "cluster set_timeout invalid")
+          t.check(is_ok(cc.update_slotmap()), "cluster update_slotmap ok")
+
+          // "foo" hashes to slot 12182 (>= 8192 -> node B); "bar" hashes to slot 5061 (< 8192 -> node A)
+          t.check(is_ok(cc.set("bar", "val_a")), "cluster set bar on A")
+          t.check(is_ok(cc.set("foo", "val_b")), "cluster set foo on B")
+          t.check((cc.get("bar") ?? "") == "A:val_a", "cluster get bar routed to A")
+          t.check((cc.get("foo") ?? "") == "B:val_b", "cluster get foo routed to B")
+          t.check((cc.incr("cnt_b") ?? 0) == 1, "cluster incr")
+          t.check((cc.del("bar") ?? 0) == 1, "cluster del")
+
+          // Cluster pipeline across both nodes
+          if replies = cc.pipeline([["SET", "bar", "p1"], ["GET", "bar"], ["GET", "foo"]]) {
+            t.check(replies.size == 3, "cluster pipeline size")
+            t.check((replies[1].as_string() ?? "") == "A:p1", "cluster pipeline A")
+            t.check((replies[2].as_string() ?? "") == "B:val_b", "cluster pipeline B")
+          } else e {
+            t.check(false, e.message())
+          }
+
+          // Cluster error paths
+          empty_cmd: Array(String) = []
+          if _ = cc.command(empty_cmd) {
+            t.check(false, "cluster empty cmd")
+          } else e {
+            t.check(e.message() == "empty command", "cluster empty cmd msg")
+          }
+          if _ = cc.pipeline([empty_cmd]) {
+            t.check(false, "cluster empty pipe cmd")
+          } else e {
+            t.check(e.message() == "empty command in pipeline", "cluster empty pipe msg")
+          }
+          if _ = cc.pipeline([["NO_KEY_CMD_UNKNOWN"]]) {
+            t.check(false, "cluster bad pipe cmd")
+          } else _ {
+            t.check(true, "cluster bad pipe cmd failed")
+          }
+          if _ = cc.command(["NO_KEY_CMD_UNKNOWN"]) {
+            t.check(false, "cluster bad cmd")
+          } else _ {
+            t.check(true, "cluster bad cmd failed")
+          }
+
+          // Drop connection on node B and verify cluster pipeline get_reply failure
+          if _ = cc.pipeline([["DROP", "foo"]]) {
+            t.check(false, "cluster drop pipe")
+          } else _ {
+            t.check(true, "cluster drop pipe failed")
+          }
+
+          // Trigger update_slotmap failure
+          if sc = redis.connect("127.0.0.1", port_a, 1000) {
+            defer sc.close()
+            _ = sc.command(["FAIL_SLOTS"])
+          } else _ { }
+          t.check(!is_ok(cc.update_slotmap()), "cluster update_slotmap error")
+
+          cc.close()
+          cc.close()
+          t.check(cc.is_closed(), "cluster is_closed true")
+          t.check(err_msg(cc.set_timeout(100)) == "cluster connection closed", "cluster set_timeout closed")
+          t.check(err_msg(cc.update_slotmap()) == "cluster connection closed", "cluster update_slotmap closed")
+          if _ = cc.command(["GET", "foo"]) {
+            t.check(false, "cluster cmd closed")
+          } else e {
+            t.check(e.message() == "cluster connection closed", "cluster cmd closed msg")
+          }
+          if _ = cc.pipeline([["GET", "foo"]]) {
+            t.check(false, "cluster pipe closed")
+          } else e {
+            t.check(e.message() == "cluster connection closed", "cluster pipe closed msg")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        if sc = redis.connect("127.0.0.1", port_a, 1000) {
+          defer sc.close()
+          _ = sc.command(["SHUTDOWN_MOCK"])
+        } else _ { }
+      } else {
+        t.check(false, "cluster nodes failed to bind")
+      }
+
+      _ = cluster_proc.join()
+      _ = process.run("rm", ["-f", ports_file])
+
+      // Connect failure on unreachable cluster seed
+      if _ = redis.connect_cluster("127.0.0.1:1", 200) {
+        t.check(false, "cluster connect failure expected")
+      } else e {
+        t.check(e.message().size > 0, "cluster connect failure msg")
+      }
       nil
     })
 

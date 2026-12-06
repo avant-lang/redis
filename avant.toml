@@ -1,10 +1,26 @@
 [package]
 name = "redis"
-version = "0.1.0"
+version = "0.2.0"
 
 [c]
-sources = ["c/avant_redis_shim.c"]
-pkg = ["hiredis"]
+sources = [
+  "c/avant_redis_shim.c",
+  "c/libvalkey/src/adlist.c",
+  "c/libvalkey/src/alloc.c",
+  "c/libvalkey/src/async.c",
+  "c/libvalkey/src/cluster.c",
+  "c/libvalkey/src/command.c",
+  "c/libvalkey/src/conn.c",
+  "c/libvalkey/src/crc16.c",
+  "c/libvalkey/src/dict.c",
+  "c/libvalkey/src/net.c",
+  "c/libvalkey/src/read.c",
+  "c/libvalkey/src/sds.c",
+  "c/libvalkey/src/sockcompat.c",
+  "c/libvalkey/src/valkey.c",
+  "c/libvalkey/src/vkutil.c",
+]
+include = ["c/libvalkey/include", "c/libvalkey/include/valkey", "c/libvalkey/src"]
 
 [coverage]
 include = ["."]
