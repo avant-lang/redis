@@ -1,5 +1,6 @@
 #include <valkey/valkey.h>
 #include <valkey/cluster.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -295,4 +296,213 @@ void *avant_redis_reply_element(void *r, int64_t idx) {
 
 void avant_redis_reply_free(void *r) {
     if (r) freeReplyObject(r);
+}
+
+
+/* ---- Thread-Safe Connection Pool (const class Pool handle) ---- */
+
+#define AVANT_REDIS_MAX_POOLS 64
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    char host[256];
+    int32_t port;
+    int64_t timeout_ms;
+    int32_t max_conns;
+    int32_t idle_count;
+    int32_t active_count;
+    int32_t closed;
+    valkeyContext **idle;
+} AvantRedisPool;
+
+static pthread_mutex_t g_pools_mu = PTHREAD_MUTEX_INITIALIZER;
+static AvantRedisPool *g_pools[AVANT_REDIS_MAX_POOLS];
+
+static valkeyContext *pool_dial(AvantRedisPool *p) {
+    valkeyContext *c = (p->timeout_ms > 0)
+        ? valkeyConnectWithTimeout(p->host, (int)p->port, ms_to_tv(p->timeout_ms))
+        : valkeyConnect(p->host, (int)p->port);
+    if (!c) {
+        set_err("out of memory allocating valkey context");
+        return NULL;
+    }
+    if (c->err) {
+        set_err(c->errstr);
+        valkeyFree(c);
+        return NULL;
+    }
+    valkeySetPushCallback(c, NULL);
+    return c;
+}
+
+int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms, int32_t max_conns) {
+    if (!host || !host[0] || max_conns <= 0) {
+        set_err("invalid pool configuration");
+        return 0;
+    }
+    AvantRedisPool *p = (AvantRedisPool *)calloc(1, sizeof(AvantRedisPool));
+    if (!p) {
+        set_err("out of memory allocating redis pool");
+        return 0;
+    }
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_cond_init(&p->cv, NULL);
+    size_t hlen = strlen(host);
+    if (hlen >= sizeof(p->host)) hlen = sizeof(p->host) - 1;
+    memcpy(p->host, host, hlen);
+    p->host[hlen] = '\0';
+    p->port = port;
+    p->timeout_ms = timeout_ms;
+    p->max_conns = max_conns;
+    p->idle = (valkeyContext **)calloc((size_t)max_conns, sizeof(valkeyContext *));
+    if (!p->idle) {
+        pthread_cond_destroy(&p->cv);
+        pthread_mutex_destroy(&p->mu);
+        free(p);
+        set_err("out of memory allocating redis pool slots");
+        return 0;
+    }
+    valkeyContext *initial = pool_dial(p);
+    if (!initial) {
+        free(p->idle);
+        pthread_cond_destroy(&p->cv);
+        pthread_mutex_destroy(&p->mu);
+        free(p);
+        return 0;
+    }
+    p->idle[0] = initial;
+    p->idle_count = 1;
+
+    pthread_mutex_lock(&g_pools_mu);
+    int64_t slot = 0;
+    for (int i = 1; i < AVANT_REDIS_MAX_POOLS; i++) {
+        if (!g_pools[i]) {
+            g_pools[i] = p;
+            slot = (int64_t)i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_pools_mu);
+    if (slot == 0) {
+        valkeyFree(initial);
+        free(p->idle);
+        pthread_cond_destroy(&p->cv);
+        pthread_mutex_destroy(&p->mu);
+        free(p);
+        set_err("too many active redis pools");
+        return 0;
+    }
+    g_last_err[0] = '\0';
+    return slot;
+}
+
+void avant_redis_pool_close(int64_t pool_id) {
+    if (pool_id <= 0 || pool_id >= AVANT_REDIS_MAX_POOLS) return;
+    pthread_mutex_lock(&g_pools_mu);
+    AvantRedisPool *p = g_pools[pool_id];
+    g_pools[pool_id] = NULL;
+    pthread_mutex_unlock(&g_pools_mu);
+    if (!p) return;
+
+    pthread_mutex_lock(&p->mu);
+    p->closed = 1;
+    for (int32_t i = 0; i < p->idle_count; i++) {
+        if (p->idle[i]) valkeyFree(p->idle[i]);
+    }
+    p->idle_count = 0;
+    pthread_cond_broadcast(&p->cv);
+    while (p->active_count > 0) {
+        pthread_cond_wait(&p->cv, &p->mu);
+    }
+    pthread_mutex_unlock(&p->mu);
+
+    free(p->idle);
+    pthread_cond_destroy(&p->cv);
+    pthread_mutex_destroy(&p->mu);
+    free(p);
+}
+
+void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int64_t pack_len) {
+    if (pool_id <= 0 || pool_id >= AVANT_REDIS_MAX_POOLS) {
+        set_err("pool closed");
+        return NULL;
+    }
+    int argc = 0;
+    const char **argv = NULL;
+    size_t *lens = NULL;
+    if (unpack_argv(pack, pack_len, &argc, &argv, &lens) != 0) {
+        set_err("invalid command arguments");
+        return NULL;
+    }
+
+    pthread_mutex_lock(&g_pools_mu);
+    AvantRedisPool *p = g_pools[pool_id];
+    if (!p) {
+        pthread_mutex_unlock(&g_pools_mu);
+        free(argv);
+        free(lens);
+        set_err("pool closed");
+        return NULL;
+    }
+    pthread_mutex_lock(&p->mu);
+    pthread_mutex_unlock(&g_pools_mu);
+
+    valkeyContext *c = NULL;
+    while (!p->closed) {
+        if (p->idle_count > 0) {
+            c = p->idle[--p->idle_count];
+            p->active_count++;
+            break;
+        }
+        if (p->active_count < p->max_conns) {
+            p->active_count++;
+            break;
+        }
+        pthread_cond_wait(&p->cv, &p->mu);
+    }
+    if (p->closed) {
+        pthread_mutex_unlock(&p->mu);
+        free(argv);
+        free(lens);
+        set_err("pool closed");
+        return NULL;
+    }
+    pthread_mutex_unlock(&p->mu);
+
+    if (!c) {
+        c = pool_dial(p);
+    }
+    void *reply = NULL;
+    if (c) {
+        reply = valkeyCommandArgv(c, argc, argv, lens);
+        if (!reply && c->err) {
+            valkeyFree(c);
+            c = pool_dial(p);
+            if (c) {
+                reply = valkeyCommandArgv(c, argc, argv, lens);
+            }
+        }
+        if (!reply && c && c->err) {
+            set_err(c->errstr);
+            valkeyFree(c);
+            c = NULL;
+        }
+    }
+    free(argv);
+    free(lens);
+
+    pthread_mutex_lock(&p->mu);
+    p->active_count--;
+    if (c) {
+        if (p->closed || p->idle_count >= p->max_conns) {
+            valkeyFree(c);
+        } else {
+            p->idle[p->idle_count++] = c;
+        }
+    }
+    pthread_cond_signal(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+
+    return reply;
 }

@@ -31,6 +31,10 @@ lib ValkeyC {
   fun avant_redis_reply_elements(r: Ptr(Void)): Int
   fun avant_redis_reply_element(r: Ptr(Void), idx: Int): Ptr(Void)
   fun avant_redis_reply_free(r: Ptr(Void))
+
+  fun blocking avant_redis_pool_new(host: String, port: Int32, timeout_ms: Int, max_conns: Int32): Int
+  fun blocking avant_redis_pool_close(pool_id: Int)
+  fun blocking avant_redis_pool_command_packed(pool_id: Int, pack: String, pack_len: Int): Ptr(Void)?
 }
 
 const reply_string = 1
@@ -341,6 +345,27 @@ pub class Client {
     return
   }
 
+  pub fn set_ex_nx(key: String, seconds: Int, value: String): Bool | RedisError {
+    r = self.command(["SET", key, value, "EX", "${seconds}", "NX"])?
+    !r.is_nil()
+  }
+
+  pub fn pttl(key: String): Int | RedisError {
+    r = self.command(["PTTL", key])?
+    r.int_val
+  }
+
+  pub fn eval(script: String, keys: Array(String), args: Array(String)): Reply | RedisError {
+    cmd: Array(String) = ["EVAL", script, "${keys.size}"]
+    for k in keys {
+      cmd.push(k)
+    }
+    for a in args {
+      cmd.push(a)
+    }
+    self.command(cmd)
+  }
+
   pub fn del(key: String): Int | RedisError {
     r = self.command(["DEL", key])?
     r.int_val
@@ -557,6 +582,97 @@ pub fn connect(host: String, port: Int = 6379, timeout_ms: Int = 5000): Client |
 
 pub fn connect_unix(path: String, timeout_ms: Int = 5000): Client | RedisError {
   Client.connect_unix(path, timeout_ms)
+}
+
+pub const class Pool {
+  pub id: Int
+
+  fn initialize(self.id) {
+  }
+
+  pub fn self.connect(host: String, port: Int = 6379, timeout_ms: Int = 5000, max_conns: Int = 8): Pool | RedisError {
+    pid = ValkeyC.avant_redis_pool_new(host, port.to_i32(), timeout_ms, max_conns.to_i32())
+    if pid > 0 {
+      return Pool.new(pid)
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn close {
+    ValkeyC.avant_redis_pool_close(self.id)
+  }
+
+  pub fn command(args: Array(String)): Reply | RedisError {
+    if args.size == 0 {
+      return RedisError { msg: "empty command" }
+    }
+    packed = pack_args(args)
+    if r = ValkeyC.avant_redis_pool_command_packed(self.id, packed.to_s(), packed.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      return decode_reply(r)
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn ping: String | RedisError {
+    r = self.command(["PING"])?
+    r.str_val
+  }
+
+  pub fn get(key: String): String? | RedisError {
+    r = self.command(["GET", key])?
+    r.as_string()
+  }
+
+  pub fn set(key: String, value: String): Void | RedisError {
+    _ = self.command(["SET", key, value])?
+    return
+  }
+
+  pub fn set_ex(key: String, seconds: Int, value: String): Void | RedisError {
+    _ = self.command(["SETEX", key, "${seconds}", value])?
+    return
+  }
+
+  pub fn set_ex_nx(key: String, seconds: Int, value: String): Bool | RedisError {
+    r = self.command(["SET", key, value, "EX", "${seconds}", "NX"])?
+    !r.is_nil()
+  }
+
+  pub fn del(key: String): Int | RedisError {
+    r = self.command(["DEL", key])?
+    r.int_val
+  }
+
+  pub fn incr(key: String): Int | RedisError {
+    r = self.command(["INCR", key])?
+    r.int_val
+  }
+
+  pub fn expire(key: String, seconds: Int): Bool | RedisError {
+    r = self.command(["EXPIRE", key, "${seconds}"])?
+    r.int_val > 0
+  }
+
+  pub fn pttl(key: String): Int | RedisError {
+    r = self.command(["PTTL", key])?
+    r.int_val
+  }
+
+  pub fn eval(script: String, keys: Array(String), args: Array(String)): Reply | RedisError {
+    cmd: Array(String) = ["EVAL", script, "${keys.size}"]
+    for k in keys {
+      cmd.push(k)
+    }
+    for a in args {
+      cmd.push(a)
+    }
+    self.command(cmd)
+  }
+}
+
+pub fn connect_pool(host: String, port: Int = 6379, timeout_ms: Int = 5000, max_conns: Int = 8): Pool | RedisError {
+  Pool.connect(host, port, timeout_ms, max_conns)
 }
 
 pub fn connect_cluster(initial_nodes: String, timeout_ms: Int = 5000, username: String = "", password: String = ""): ClusterClient | RedisError {
