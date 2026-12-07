@@ -1,5 +1,6 @@
 // Valkey / Redis client for Avant backed by vendored libvalkey (standalone + Cluster + RESP3).
 // All blocking network calls release the GC safepoint via `blocking`.
+import std.gc
 
 lib ValkeyC {
   fun blocking avant_redis_connect(host: String, port: Int32, timeout_ms: Int): Ptr(Void)?
@@ -381,6 +382,12 @@ pub class Client: Commands {
   ctx: Ptr(Void)?
 
   fn initialize(self.ctx) {
+    raw = self.ctx
+    gc.finalize(self, () {
+      if c = raw {
+        ValkeyC.avant_redis_free(c)
+      }
+    })
   }
 
   pub fn self.connect(host: String, port: Int = 6379, timeout_ms: Int = 5000): Client | RedisError {
@@ -402,6 +409,7 @@ pub class Client: Commands {
   }
 
   pub fn close {
+    gc.unfinalize(self)
     if c = self.ctx {
       self.ctx = nil
       ValkeyC.avant_redis_free(c)
@@ -459,6 +467,12 @@ pub class ClusterClient: Commands {
   ctx: Ptr(Void)?
 
   fn initialize(self.ctx) {
+    raw = self.ctx
+    gc.finalize(self, () {
+      if c = raw {
+        ValkeyC.avant_redis_cluster_free(c)
+      }
+    })
   }
 
   pub fn self.connect(initial_nodes: String, timeout_ms: Int = 5000, username: String = "", password: String = ""): ClusterClient | RedisError {
@@ -476,6 +490,7 @@ pub class ClusterClient: Commands {
   }
 
   pub fn close {
+    gc.unfinalize(self)
     if c = self.ctx {
       self.ctx = nil
       ValkeyC.avant_redis_cluster_free(c)
@@ -561,6 +576,10 @@ pub const class Pool: Commands {
   pub id: Int
 
   fn initialize(self.id) {
+    pid = self.id
+    gc.finalize(self, () {
+      ValkeyC.avant_redis_pool_close(pid)
+    })
   }
 
   pub fn self.connect(host: String, port: Int = 6379, timeout_ms: Int = 5000, max_conns: Int = 8): Pool | RedisError {
@@ -572,6 +591,7 @@ pub const class Pool: Commands {
   }
 
   pub fn close {
+    gc.unfinalize(self)
     ValkeyC.avant_redis_pool_close(self.id)
   }
 
