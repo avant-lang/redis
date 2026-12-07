@@ -58,81 +58,80 @@ pub struct RedisError: Error {
   }
 }
 
-pub enum ReplyKind {
-  str
-  int_val
-  float_val
-  bool_val
-  status
+pub enum Reply {
+  str(String)
+  int_val(Int)
+  float_val(Float64)
+  bool_val(Bool)
+  status(String)
   nil_val
-  array
-  map
-  set_val
-  push
-  bignum
-  verbatim
-}
-
-pub class Reply {
-  pub kind: ReplyKind
-  pub str_val: String
-  pub int_val: Int
-  pub float_val: Float64
-  pub items: Array(Reply)
-
-  pub fn initialize(self.kind, self.str_val, self.int_val, self.float_val, self.items) {
-  }
+  array(Array(Reply))
+  map(Array(Reply))
+  set_val(Array(Reply))
+  push(Array(Reply))
+  bignum(String)
+  verbatim(String)
 
   pub fn is_nil: Bool {
-    self.kind == ReplyKind.nil_val
+    switch self {
+      case nil_val { true }
+      else { false }
+    }
   }
 
   pub fn as_string: String? {
-    if self.kind == ReplyKind.str || self.kind == ReplyKind.status || self.kind == ReplyKind.bignum || self.kind == ReplyKind.verbatim {
-      return self.str_val
+    switch self {
+      case str (s) { s }
+      case status (s) { s }
+      case bignum (s) { s }
+      case verbatim (s) { s }
+      else { nil }
     }
-    nil
   }
 
   pub fn as_int: Int? {
-    if self.kind == ReplyKind.int_val {
-      return self.int_val
+    switch self {
+      case int_val (v) { v }
+      else { nil }
     }
-    nil
   }
 
   pub fn as_float: Float64? {
-    if self.kind == ReplyKind.float_val {
-      return self.float_val
+    switch self {
+      case float_val (v) { v }
+      else { nil }
     }
-    nil
   }
 
   pub fn as_bool: Bool? {
-    if self.kind == ReplyKind.bool_val {
-      return self.int_val != 0
+    switch self {
+      case bool_val (b) { b }
+      else { nil }
     }
-    nil
   }
 
   pub fn as_array: Array(Reply)? {
-    if self.kind == ReplyKind.array || self.kind == ReplyKind.set_val || self.kind == ReplyKind.push {
-      return self.items
+    switch self {
+      case array (xs) { xs }
+      case set_val (xs) { xs }
+      case push (xs) { xs }
+      else { nil }
     }
-    nil
   }
 
   pub fn as_map: Hash(String, Reply)? {
-    if self.kind != ReplyKind.map {
-      return nil
+    switch self {
+      case map (xs) {
+        out = Hash(String, Reply).new()
+        i = 0
+        while i + 1 < xs.size {
+          out[xs[i].as_string() ?? ""] = xs[i + 1]
+          i += 2
+        }
+        out
+      }
+      else { nil }
     }
-    out = Hash(String, Reply).new()
-    i = 0
-    while i + 1 < self.items.size {
-      out[self.items[i].str_val] = self.items[i + 1]
-      i += 2
-    }
-    out
   }
 }
 
@@ -161,50 +160,50 @@ fn decode_reply(r: Ptr(Void)): Reply | RedisError {
   t = ValkeyC.avant_redis_reply_type(r).to_i()
   if t == reply_string {
     s = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
-    return Reply.new(ReplyKind.str, s, 0, 0.0, [])
+    return Reply.str(s)
   }
   if t == reply_status {
     s = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
-    return Reply.new(ReplyKind.status, s, 0, 0.0, [])
+    return Reply.status(s)
   }
   if t == reply_bignum {
     s = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
-    return Reply.new(ReplyKind.bignum, s, 0, 0.0, [])
+    return Reply.bignum(s)
   }
   if t == reply_verb {
     s = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
-    return Reply.new(ReplyKind.verbatim, s, 0, 0.0, [])
+    return Reply.verbatim(s)
   }
   if t == reply_integer {
     v = ValkeyC.avant_redis_reply_int(r)
-    return Reply.new(ReplyKind.int_val, "", v, 0.0, [])
+    return Reply.int_val(v)
   }
   if t == reply_double {
     d = ValkeyC.avant_redis_reply_dval(r)
-    return Reply.new(ReplyKind.float_val, "", 0, d, [])
+    return Reply.float_val(d)
   }
   if t == reply_bool {
     v = ValkeyC.avant_redis_reply_int(r)
-    return Reply.new(ReplyKind.bool_val, "", v, 0.0, [])
+    return Reply.bool_val(v != 0)
   }
   if t == reply_nil {
-    return Reply.new(ReplyKind.nil_val, "", 0, 0.0, [])
+    return Reply.nil_val
   }
   if t == reply_array {
     items = decode_items(r)?
-    return Reply.new(ReplyKind.array, "", 0, 0.0, items)
+    return Reply.array(items)
   }
   if t == reply_map {
     items = decode_items(r)?
-    return Reply.new(ReplyKind.map, "", 0, 0.0, items)
+    return Reply.map(items)
   }
   if t == reply_set {
     items = decode_items(r)?
-    return Reply.new(ReplyKind.set_val, "", 0, 0.0, items)
+    return Reply.set_val(items)
   }
   if t == reply_push {
     items = decode_items(r)?
-    return Reply.new(ReplyKind.push, "", 0, 0.0, items)
+    return Reply.push(items)
   }
   err_msg = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
   RedisError { msg: err_msg }
@@ -214,7 +213,7 @@ fn items_to_hash(items: Array(Reply)): Hash(String, String) {
   out = Hash(String, String).new()
   i = 0
   while i + 1 < items.size {
-    out[items[i].str_val] = items[i + 1].str_val
+    out[items[i].as_string() ?? ""] = items[i + 1].as_string() ?? ""
     i += 2
   }
   out
@@ -223,7 +222,7 @@ fn items_to_hash(items: Array(Reply)): Hash(String, String) {
 fn items_to_strings(items: Array(Reply)): Array(String) {
   out: Array(String) = []
   for item in items {
-    out.push(item.str_val)
+    out.push(item.as_string() ?? "")
   }
   out
 }
@@ -233,7 +232,7 @@ pub interface Commands {
 
   fn ping: String | RedisError {
     r = self.command(["PING"])?
-    r.str_val
+    r.as_string() ?? ""
   }
 
   fn auth(password: String): Void | RedisError {
@@ -264,7 +263,7 @@ pub interface Commands {
 
   fn pttl(key: String): Int | RedisError {
     r = self.command(["PTTL", key])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn eval(script: String, keys: Array(String), args: Array(String)): Reply | RedisError {
@@ -280,37 +279,37 @@ pub interface Commands {
 
   fn del(key: String): Int | RedisError {
     r = self.command(["DEL", key])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn exists(key: String): Bool | RedisError {
     r = self.command(["EXISTS", key])?
-    r.int_val > 0
+    (r.as_int() ?? 0) > 0
   }
 
   fn incr(key: String): Int | RedisError {
     r = self.command(["INCR", key])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn decr(key: String): Int | RedisError {
     r = self.command(["DECR", key])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn expire(key: String, seconds: Int): Bool | RedisError {
     r = self.command(["EXPIRE", key, "${seconds}"])?
-    r.int_val > 0
+    (r.as_int() ?? 0) > 0
   }
 
   fn ttl(key: String): Int | RedisError {
     r = self.command(["TTL", key])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn hset(key: String, field: String, value: String): Int | RedisError {
     r = self.command(["HSET", key, field, value])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn hget(key: String, field: String): String? | RedisError {
@@ -320,22 +319,26 @@ pub interface Commands {
 
   fn hdel(key: String, field: String): Int | RedisError {
     r = self.command(["HDEL", key, field])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn hgetall(key: String): Hash(String, String) | RedisError {
     r = self.command(["HGETALL", key])?
-    items_to_hash(r.items)
+    switch r {
+      case array (xs) { items_to_hash(xs) }
+      case map (xs) { items_to_hash(xs) }
+      else { Hash(String, String).new() }
+    }
   }
 
   fn lpush(key: String, value: String): Int | RedisError {
     r = self.command(["LPUSH", key, value])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn rpush(key: String, value: String): Int | RedisError {
     r = self.command(["RPUSH", key, value])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn lpop(key: String): String? | RedisError {
@@ -350,27 +353,27 @@ pub interface Commands {
 
   fn lrange(key: String, start: Int, stop: Int): Array(String) | RedisError {
     r = self.command(["LRANGE", key, "${start}", "${stop}"])?
-    items_to_strings(r.items)
+    items_to_strings(r.as_array() ?? [])
   }
 
   fn sadd(key: String, member: String): Int | RedisError {
     r = self.command(["SADD", key, member])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn srem(key: String, member: String): Int | RedisError {
     r = self.command(["SREM", key, member])?
-    r.int_val
+    r.as_int() ?? 0
   }
 
   fn smembers(key: String): Array(String) | RedisError {
     r = self.command(["SMEMBERS", key])?
-    items_to_strings(r.items)
+    items_to_strings(r.as_array() ?? [])
   }
 
   fn publish(channel: String, payload: String): Int | RedisError {
     r = self.command(["PUBLISH", channel, payload])?
-    r.int_val
+    r.as_int() ?? 0
   }
 }
 
