@@ -228,7 +228,153 @@ fn items_to_strings(items: Array(Reply)): Array(String) {
   out
 }
 
-pub class Client {
+pub interface Commands {
+  fn command(args: Array(String)): Reply | RedisError
+
+  fn ping: String | RedisError {
+    r = self.command(["PING"])?
+    r.str_val
+  }
+
+  fn auth(password: String): Void | RedisError {
+    _ = self.command(["AUTH", password])?
+  }
+
+  fn select(db: Int): Void | RedisError {
+    _ = self.command(["SELECT", "${db}"])?
+  }
+
+  fn get(key: String): String? | RedisError {
+    r = self.command(["GET", key])?
+    r.as_string()
+  }
+
+  fn set(key: String, value: String): Void | RedisError {
+    _ = self.command(["SET", key, value])?
+  }
+
+  fn set_ex(key: String, seconds: Int, value: String): Void | RedisError {
+    _ = self.command(["SETEX", key, "${seconds}", value])?
+  }
+
+  fn set_ex_nx(key: String, seconds: Int, value: String): Bool | RedisError {
+    r = self.command(["SET", key, value, "EX", "${seconds}", "NX"])?
+    !r.is_nil()
+  }
+
+  fn pttl(key: String): Int | RedisError {
+    r = self.command(["PTTL", key])?
+    r.int_val
+  }
+
+  fn eval(script: String, keys: Array(String), args: Array(String)): Reply | RedisError {
+    cmd: Array(String) = ["EVAL", script, "${keys.size}"]
+    for k in keys {
+      cmd.push(k)
+    }
+    for a in args {
+      cmd.push(a)
+    }
+    self.command(cmd)
+  }
+
+  fn del(key: String): Int | RedisError {
+    r = self.command(["DEL", key])?
+    r.int_val
+  }
+
+  fn exists(key: String): Bool | RedisError {
+    r = self.command(["EXISTS", key])?
+    r.int_val > 0
+  }
+
+  fn incr(key: String): Int | RedisError {
+    r = self.command(["INCR", key])?
+    r.int_val
+  }
+
+  fn decr(key: String): Int | RedisError {
+    r = self.command(["DECR", key])?
+    r.int_val
+  }
+
+  fn expire(key: String, seconds: Int): Bool | RedisError {
+    r = self.command(["EXPIRE", key, "${seconds}"])?
+    r.int_val > 0
+  }
+
+  fn ttl(key: String): Int | RedisError {
+    r = self.command(["TTL", key])?
+    r.int_val
+  }
+
+  fn hset(key: String, field: String, value: String): Int | RedisError {
+    r = self.command(["HSET", key, field, value])?
+    r.int_val
+  }
+
+  fn hget(key: String, field: String): String? | RedisError {
+    r = self.command(["HGET", key, field])?
+    r.as_string()
+  }
+
+  fn hdel(key: String, field: String): Int | RedisError {
+    r = self.command(["HDEL", key, field])?
+    r.int_val
+  }
+
+  fn hgetall(key: String): Hash(String, String) | RedisError {
+    r = self.command(["HGETALL", key])?
+    items_to_hash(r.items)
+  }
+
+  fn lpush(key: String, value: String): Int | RedisError {
+    r = self.command(["LPUSH", key, value])?
+    r.int_val
+  }
+
+  fn rpush(key: String, value: String): Int | RedisError {
+    r = self.command(["RPUSH", key, value])?
+    r.int_val
+  }
+
+  fn lpop(key: String): String? | RedisError {
+    r = self.command(["LPOP", key])?
+    r.as_string()
+  }
+
+  fn rpop(key: String): String? | RedisError {
+    r = self.command(["RPOP", key])?
+    r.as_string()
+  }
+
+  fn lrange(key: String, start: Int, stop: Int): Array(String) | RedisError {
+    r = self.command(["LRANGE", key, "${start}", "${stop}"])?
+    items_to_strings(r.items)
+  }
+
+  fn sadd(key: String, member: String): Int | RedisError {
+    r = self.command(["SADD", key, member])?
+    r.int_val
+  }
+
+  fn srem(key: String, member: String): Int | RedisError {
+    r = self.command(["SREM", key, member])?
+    r.int_val
+  }
+
+  fn smembers(key: String): Array(String) | RedisError {
+    r = self.command(["SMEMBERS", key])?
+    items_to_strings(r.items)
+  }
+
+  fn publish(channel: String, payload: String): Int | RedisError {
+    r = self.command(["PUBLISH", channel, payload])?
+    r.int_val
+  }
+}
+
+pub class Client: Commands {
   ctx: Ptr(Void)?
 
   fn initialize(self.ctx) {
@@ -249,10 +395,7 @@ pub class Client {
   }
 
   pub fn is_closed: Bool {
-    if _ = self.ctx {
-      return false
-    }
-    true
+    self.ctx.is_nil()
   }
 
   pub fn close {
@@ -263,206 +406,53 @@ pub class Client {
   }
 
   pub fn set_timeout(timeout_ms: Int): Void | RedisError {
-    if c = self.ctx {
-      if ValkeyC.avant_redis_set_timeout(c, timeout_ms).to_i() != 0 {
-        return RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
-      }
-      return
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if ValkeyC.avant_redis_set_timeout(c, timeout_ms).to_i() != 0 {
+      return RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
     }
-    return RedisError { msg: "connection closed" }
   }
 
   pub fn command(args: Array(String)): Reply | RedisError {
-    if c = self.ctx {
-      if args.size == 0 {
-        return RedisError { msg: "empty command" }
-      }
-      packed = pack_args(args)
-      if r = ValkeyC.avant_redis_command_packed(c, packed.to_s(), packed.size) {
-        defer ValkeyC.avant_redis_reply_free(r)
-        return decode_reply(r)
-      }
-      return RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if args.size == 0 {
+      return RedisError { msg: "empty command" }
     }
-    RedisError { msg: "connection closed" }
+    packed = pack_args(args)
+    if r = ValkeyC.avant_redis_command_packed(c, packed.to_s(), packed.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      return decode_reply(r)
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
   }
 
   pub fn pipeline(cmds: Array(Array(String))): Array(Reply) | RedisError {
-    if c = self.ctx {
-      for cmd in cmds {
-        if cmd.size == 0 {
-          return RedisError { msg: "empty command in pipeline" }
-        }
-        packed = pack_args(cmd)
-        _ = ValkeyC.avant_redis_append_packed(c, packed.to_s(), packed.size)
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    for cmd in cmds {
+      if cmd.size == 0 {
+        return RedisError { msg: "empty command in pipeline" }
       }
-      out: Array(Reply) = []
-      for i in 0..cmds.size {
-        if r = ValkeyC.avant_redis_get_reply(c) {
-          defer ValkeyC.avant_redis_reply_free(r)
-          dec = decode_reply(r)?
-          out.push(dec)
-        } else {
-          return RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
-        }
-      }
-      return out
+      packed = pack_args(cmd)
+      _ = ValkeyC.avant_redis_append_packed(c, packed.to_s(), packed.size)
     }
-    RedisError { msg: "connection closed" }
+    out: Array(Reply) = []
+    for i in 0..cmds.size {
+      if r = ValkeyC.avant_redis_get_reply(c) {
+        defer ValkeyC.avant_redis_reply_free(r)
+        dec = decode_reply(r)?
+        out.push(dec)
+      } else {
+        return RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+      }
+    }
+    out
   }
 
   pub fn hello(proto_ver: Int = 3): Reply | RedisError {
     self.command(["HELLO", "${proto_ver}"])
   }
-
-  pub fn ping: String | RedisError {
-    r = self.command(["PING"])?
-    r.str_val
-  }
-
-  pub fn auth(password: String): Void | RedisError {
-    _ = self.command(["AUTH", password])?
-    return
-  }
-
-  pub fn select(db: Int): Void | RedisError {
-    _ = self.command(["SELECT", "${db}"])?
-    return
-  }
-
-  pub fn get(key: String): String? | RedisError {
-    r = self.command(["GET", key])?
-    r.as_string()
-  }
-
-  pub fn set(key: String, value: String): Void | RedisError {
-    _ = self.command(["SET", key, value])?
-    return
-  }
-
-  pub fn set_ex(key: String, seconds: Int, value: String): Void | RedisError {
-    _ = self.command(["SETEX", key, "${seconds}", value])?
-    return
-  }
-
-  pub fn set_ex_nx(key: String, seconds: Int, value: String): Bool | RedisError {
-    r = self.command(["SET", key, value, "EX", "${seconds}", "NX"])?
-    !r.is_nil()
-  }
-
-  pub fn pttl(key: String): Int | RedisError {
-    r = self.command(["PTTL", key])?
-    r.int_val
-  }
-
-  pub fn eval(script: String, keys: Array(String), args: Array(String)): Reply | RedisError {
-    cmd: Array(String) = ["EVAL", script, "${keys.size}"]
-    for k in keys {
-      cmd.push(k)
-    }
-    for a in args {
-      cmd.push(a)
-    }
-    self.command(cmd)
-  }
-
-  pub fn del(key: String): Int | RedisError {
-    r = self.command(["DEL", key])?
-    r.int_val
-  }
-
-  pub fn exists(key: String): Bool | RedisError {
-    r = self.command(["EXISTS", key])?
-    r.int_val > 0
-  }
-
-  pub fn incr(key: String): Int | RedisError {
-    r = self.command(["INCR", key])?
-    r.int_val
-  }
-
-  pub fn decr(key: String): Int | RedisError {
-    r = self.command(["DECR", key])?
-    r.int_val
-  }
-
-  pub fn expire(key: String, seconds: Int): Bool | RedisError {
-    r = self.command(["EXPIRE", key, "${seconds}"])?
-    r.int_val > 0
-  }
-
-  pub fn ttl(key: String): Int | RedisError {
-    r = self.command(["TTL", key])?
-    r.int_val
-  }
-
-  pub fn hset(key: String, field: String, value: String): Int | RedisError {
-    r = self.command(["HSET", key, field, value])?
-    r.int_val
-  }
-
-  pub fn hget(key: String, field: String): String? | RedisError {
-    r = self.command(["HGET", key, field])?
-    r.as_string()
-  }
-
-  pub fn hdel(key: String, field: String): Int | RedisError {
-    r = self.command(["HDEL", key, field])?
-    r.int_val
-  }
-
-  pub fn hgetall(key: String): Hash(String, String) | RedisError {
-    r = self.command(["HGETALL", key])?
-    items_to_hash(r.items)
-  }
-
-  pub fn lpush(key: String, value: String): Int | RedisError {
-    r = self.command(["LPUSH", key, value])?
-    r.int_val
-  }
-
-  pub fn rpush(key: String, value: String): Int | RedisError {
-    r = self.command(["RPUSH", key, value])?
-    r.int_val
-  }
-
-  pub fn lpop(key: String): String? | RedisError {
-    r = self.command(["LPOP", key])?
-    r.as_string()
-  }
-
-  pub fn rpop(key: String): String? | RedisError {
-    r = self.command(["RPOP", key])?
-    r.as_string()
-  }
-
-  pub fn lrange(key: String, start: Int, stop: Int): Array(String) | RedisError {
-    r = self.command(["LRANGE", key, "${start}", "${stop}"])?
-    items_to_strings(r.items)
-  }
-
-  pub fn sadd(key: String, member: String): Int | RedisError {
-    r = self.command(["SADD", key, member])?
-    r.int_val
-  }
-
-  pub fn srem(key: String, member: String): Int | RedisError {
-    r = self.command(["SREM", key, member])?
-    r.int_val
-  }
-
-  pub fn smembers(key: String): Array(String) | RedisError {
-    r = self.command(["SMEMBERS", key])?
-    items_to_strings(r.items)
-  }
-
-  pub fn publish(channel: String, payload: String): Int | RedisError {
-    r = self.command(["PUBLISH", channel, payload])?
-    r.int_val
-  }
 }
 
-pub class ClusterClient {
+pub class ClusterClient: Commands {
   ctx: Ptr(Void)?
 
   fn initialize(self.ctx) {
@@ -550,26 +540,6 @@ pub class ClusterClient {
     }
     RedisError { msg: "cluster connection closed" }
   }
-
-  pub fn get(key: String): String? | RedisError {
-    r = self.command(["GET", key])?
-    r.as_string()
-  }
-
-  pub fn set(key: String, value: String): Void | RedisError {
-    _ = self.command(["SET", key, value])?
-    return
-  }
-
-  pub fn del(key: String): Int | RedisError {
-    r = self.command(["DEL", key])?
-    r.int_val
-  }
-
-  pub fn incr(key: String): Int | RedisError {
-    r = self.command(["INCR", key])?
-    r.int_val
-  }
 }
 
 pub fn slot_for_key(key: String): Int {
@@ -584,7 +554,7 @@ pub fn connect_unix(path: String, timeout_ms: Int = 5000): Client | RedisError {
   Client.connect_unix(path, timeout_ms)
 }
 
-pub const class Pool {
+pub const class Pool: Commands {
   pub id: Int
 
   fn initialize(self.id) {
@@ -612,62 +582,6 @@ pub const class Pool {
       return decode_reply(r)
     }
     RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
-  }
-
-  pub fn ping: String | RedisError {
-    r = self.command(["PING"])?
-    r.str_val
-  }
-
-  pub fn get(key: String): String? | RedisError {
-    r = self.command(["GET", key])?
-    r.as_string()
-  }
-
-  pub fn set(key: String, value: String): Void | RedisError {
-    _ = self.command(["SET", key, value])?
-    return
-  }
-
-  pub fn set_ex(key: String, seconds: Int, value: String): Void | RedisError {
-    _ = self.command(["SETEX", key, "${seconds}", value])?
-    return
-  }
-
-  pub fn set_ex_nx(key: String, seconds: Int, value: String): Bool | RedisError {
-    r = self.command(["SET", key, value, "EX", "${seconds}", "NX"])?
-    !r.is_nil()
-  }
-
-  pub fn del(key: String): Int | RedisError {
-    r = self.command(["DEL", key])?
-    r.int_val
-  }
-
-  pub fn incr(key: String): Int | RedisError {
-    r = self.command(["INCR", key])?
-    r.int_val
-  }
-
-  pub fn expire(key: String, seconds: Int): Bool | RedisError {
-    r = self.command(["EXPIRE", key, "${seconds}"])?
-    r.int_val > 0
-  }
-
-  pub fn pttl(key: String): Int | RedisError {
-    r = self.command(["PTTL", key])?
-    r.int_val
-  }
-
-  pub fn eval(script: String, keys: Array(String), args: Array(String)): Reply | RedisError {
-    cmd: Array(String) = ["EVAL", script, "${keys.size}"]
-    for k in keys {
-      cmd.push(k)
-    }
-    for a in args {
-      cmd.push(a)
-    }
-    self.command(cmd)
   }
 }
 
