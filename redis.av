@@ -9,8 +9,14 @@ lib ValkeyC {
   fun avant_redis_set_timeout(ctx: Ptr(Void), timeout_ms: Int): Int32
   fun avant_redis_free(ctx: Ptr(Void))
   fun avant_redis_errstr(ctx: Ptr(Void)): Ptr(UInt8)
+  fun blocking avant_redis_command1(ctx: Ptr(Void), a0: String, l0: Int): Ptr(Void)?
+  fun blocking avant_redis_command2(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int): Ptr(Void)?
+  fun blocking avant_redis_command3(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int, a2: String, l2: Int): Ptr(Void)?
+  fun avant_redis_append2(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int): Int32
+  fun avant_redis_append3(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int, a2: String, l2: Int): Int32
   fun blocking avant_redis_command_packed(ctx: Ptr(Void), pack: String, pack_len: Int): Ptr(Void)?
   fun avant_redis_append_packed(ctx: Ptr(Void), pack: String, pack_len: Int): Int32
+  fun avant_redis_get_reply_buffered(ctx: Ptr(Void)): Ptr(Void)?
   fun blocking avant_redis_get_reply(ctx: Ptr(Void)): Ptr(Void)?
 
   fun blocking avant_redis_cluster_connect(initial_nodes: String, timeout_ms: Int, username: String, password: String): Ptr(Void)?
@@ -137,7 +143,11 @@ pub enum Reply {
 }
 
 fn pack_args(args: Array(String)): Buf {
-  buf = Buf.new()
+  total = 4
+  for a in args {
+    total += 4 + a.size
+  }
+  buf = Buf.new(total)
   buf.push_i32_le(args.size)
   for a in args {
     buf.push_i32_le(a.size)
@@ -149,6 +159,7 @@ fn pack_args(args: Array(String)): Buf {
 fn decode_items(r: Ptr(Void)): Array(Reply) | RedisError {
   n = ValkeyC.avant_redis_reply_elements(r)
   items: Array(Reply) = []
+  items.reserve(n)
   for i in 0..n {
     sub = ValkeyC.avant_redis_reply_element(r, i)
     dec = decode_reply(sub)?
@@ -159,55 +170,52 @@ fn decode_items(r: Ptr(Void)): Array(Reply) | RedisError {
 
 fn decode_reply(r: Ptr(Void)): Reply | RedisError {
   t = ValkeyC.avant_redis_reply_type(r).to_i()
-  if t == reply_string {
-    s = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
-    return Reply.str(s)
+  switch t {
+    case reply_string {
+      Reply.str(String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r)))
+    }
+    case reply_status {
+      Reply.status(String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r)))
+    }
+    case reply_integer {
+      Reply.int_val(ValkeyC.avant_redis_reply_int(r))
+    }
+    case reply_nil {
+      Reply.nil_val
+    }
+    case reply_array {
+      items = decode_items(r)?
+      Reply.array(items)
+    }
+    case reply_double {
+      Reply.float_val(ValkeyC.avant_redis_reply_dval(r))
+    }
+    case reply_bool {
+      Reply.bool_val(ValkeyC.avant_redis_reply_int(r) != 0)
+    }
+    case reply_map {
+      items = decode_items(r)?
+      Reply.map(items)
+    }
+    case reply_set {
+      items = decode_items(r)?
+      Reply.set_val(items)
+    }
+    case reply_push {
+      items = decode_items(r)?
+      Reply.push(items)
+    }
+    case reply_bignum {
+      Reply.bignum(String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r)))
+    }
+    case reply_verb {
+      Reply.verbatim(String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r)))
+    }
+    else {
+      err_msg = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
+      RedisError { msg: err_msg }
+    }
   }
-  if t == reply_status {
-    s = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
-    return Reply.status(s)
-  }
-  if t == reply_bignum {
-    s = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
-    return Reply.bignum(s)
-  }
-  if t == reply_verb {
-    s = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
-    return Reply.verbatim(s)
-  }
-  if t == reply_integer {
-    v = ValkeyC.avant_redis_reply_int(r)
-    return Reply.int_val(v)
-  }
-  if t == reply_double {
-    d = ValkeyC.avant_redis_reply_dval(r)
-    return Reply.float_val(d)
-  }
-  if t == reply_bool {
-    v = ValkeyC.avant_redis_reply_int(r)
-    return Reply.bool_val(v != 0)
-  }
-  if t == reply_nil {
-    return Reply.nil_val
-  }
-  if t == reply_array {
-    items = decode_items(r)?
-    return Reply.array(items)
-  }
-  if t == reply_map {
-    items = decode_items(r)?
-    return Reply.map(items)
-  }
-  if t == reply_set {
-    items = decode_items(r)?
-    return Reply.set_val(items)
-  }
-  if t == reply_push {
-    items = decode_items(r)?
-    return Reply.push(items)
-  }
-  err_msg = String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r))
-  RedisError { msg: err_msg }
 }
 
 fn items_to_hash(items: Array(Reply)): Hash(String, String) {
@@ -222,6 +230,7 @@ fn items_to_hash(items: Array(Reply)): Hash(String, String) {
 
 fn items_to_strings(items: Array(Reply)): Array(String) {
   out: Array(String) = []
+  out.reserve(items.size)
   for item in items {
     out.push(item.as_string() ?? "")
   }
@@ -425,13 +434,69 @@ pub class Client: Commands {
 
   pub fn command(args: Array(String)): Reply | RedisError {
     c = self.ctx ?? return RedisError { msg: "connection closed" }
-    if args.size == 0 {
+    n = args.size
+    if n == 0 {
       return RedisError { msg: "empty command" }
     }
-    packed = pack_args(args)
-    if r = ValkeyC.avant_redis_command_packed(c, packed.to_s(), packed.size) {
+    reply_ptr = if n == 2 {
+      a0 = args[0]
+      a1 = args[1]
+      ValkeyC.avant_redis_command2(c, a0, a0.size, a1, a1.size)
+    } else if n == 3 {
+      a0 = args[0]
+      a1 = args[1]
+      a2 = args[2]
+      ValkeyC.avant_redis_command3(c, a0, a0.size, a1, a1.size, a2, a2.size)
+    } else if n == 1 {
+      a0 = args[0]
+      ValkeyC.avant_redis_command1(c, a0, a0.size)
+    } else {
+      packed = pack_args(args)
+      ValkeyC.avant_redis_command_packed(c, packed.to_s(), packed.size)
+    }
+    if r = reply_ptr {
       defer ValkeyC.avant_redis_reply_free(r)
       return decode_reply(r)
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+  }
+
+  pub fn get(key: String): String? | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if r = ValkeyC.avant_redis_command2(c, "GET", 3, key, key.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      dec = decode_reply(r)?
+      return dec.as_string()
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+  }
+
+  pub fn set(key: String, value: String): Void | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if r = ValkeyC.avant_redis_command3(c, "SET", 3, key, key.size, value, value.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      _ = decode_reply(r)?
+      return
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+  }
+
+  pub fn del(key: String): Int | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if r = ValkeyC.avant_redis_command2(c, "DEL", 3, key, key.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      dec = decode_reply(r)?
+      return dec.as_int() ?? 0
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+  }
+
+  pub fn incr(key: String): Int | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if r = ValkeyC.avant_redis_command2(c, "INCR", 4, key, key.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      dec = decode_reply(r)?
+      return dec.as_int() ?? 0
     }
     RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
   }
@@ -439,15 +504,32 @@ pub class Client: Commands {
   pub fn pipeline(cmds: Array(Array(String))): Array(Reply) | RedisError {
     c = self.ctx ?? return RedisError { msg: "connection closed" }
     for cmd in cmds {
-      if cmd.size == 0 {
+      n = cmd.size
+      if n == 0 {
         return RedisError { msg: "empty command in pipeline" }
       }
-      packed = pack_args(cmd)
-      _ = ValkeyC.avant_redis_append_packed(c, packed.to_s(), packed.size)
+      if n == 2 {
+        a0 = cmd[0]
+        a1 = cmd[1]
+        _ = ValkeyC.avant_redis_append2(c, a0, a0.size, a1, a1.size)
+      } else if n == 3 {
+        a0 = cmd[0]
+        a1 = cmd[1]
+        a2 = cmd[2]
+        _ = ValkeyC.avant_redis_append3(c, a0, a0.size, a1, a1.size, a2, a2.size)
+      } else {
+        packed = pack_args(cmd)
+        _ = ValkeyC.avant_redis_append_packed(c, packed.to_s(), packed.size)
+      }
     }
     out: Array(Reply) = []
+    out.reserve(cmds.size)
     for i in 0..cmds.size {
-      if r = ValkeyC.avant_redis_get_reply(c) {
+      if r = ValkeyC.avant_redis_get_reply_buffered(c) {
+        defer ValkeyC.avant_redis_reply_free(r)
+        dec = decode_reply(r)?
+        out.push(dec)
+      } else if r = ValkeyC.avant_redis_get_reply(c) {
         defer ValkeyC.avant_redis_reply_free(r)
         dec = decode_reply(r)?
         out.push(dec)

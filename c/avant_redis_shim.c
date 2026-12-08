@@ -90,31 +90,40 @@ const char *avant_redis_errstr(void *ctx) {
     return c->err ? c->errstr : g_last_err;
 }
 
-static int unpack_argv(const uint8_t *pack, int64_t pack_len, int *out_argc, const char ***out_argv, size_t **out_lens) {
+#define AVANT_REDIS_STACK_ARGC 16
+
+static int unpack_argv_buf(const uint8_t *pack, int64_t pack_len, int *out_argc,
+                           const char **s_argv, size_t *s_lens,
+                           const char ***out_argv, size_t **out_lens) {
     if (!pack || pack_len < 4) return -1;
     int32_t argc = 0;
     memcpy(&argc, pack, 4);
     if (argc <= 0) return -1;
-    const char **argv = (const char **)malloc((size_t)argc * sizeof(char *));
-    size_t *lens = (size_t *)malloc((size_t)argc * sizeof(size_t));
-    if (!argv || !lens) {
-        free(argv);
-        free(lens);
-        return -1;
+    const char **argv;
+    size_t *lens;
+    if (argc <= AVANT_REDIS_STACK_ARGC) {
+        argv = s_argv;
+        lens = s_lens;
+    } else {
+        argv = (const char **)malloc((size_t)argc * sizeof(char *));
+        lens = (size_t *)malloc((size_t)argc * sizeof(size_t));
+        if (!argv || !lens) {
+            free(argv);
+            free(lens);
+            return -1;
+        }
     }
     int64_t off = 4;
     for (int32_t i = 0; i < argc; i++) {
         if (off + 4 > pack_len) {
-            free(argv);
-            free(lens);
+            if (argv != s_argv) { free(argv); free(lens); }
             return -1;
         }
         int32_t n = 0;
         memcpy(&n, pack + off, 4);
         off += 4;
         if (n < 0 || off + n > pack_len) {
-            free(argv);
-            free(lens);
+            if (argv != s_argv) { free(argv); free(lens); }
             return -1;
         }
         argv[i] = (const char *)(pack + off);
@@ -127,28 +136,72 @@ static int unpack_argv(const uint8_t *pack, int64_t pack_len, int *out_argc, con
     return 0;
 }
 
+void *avant_redis_command1(void *ctx, const char *a0, int64_t l0) {
+    if (!ctx) return NULL;
+    const char *argv[1] = { a0 };
+    size_t lens[1] = { (size_t)l0 };
+    return valkeyCommandArgv((valkeyContext *)ctx, 1, argv, lens);
+}
+
+void *avant_redis_command2(void *ctx, const char *a0, int64_t l0, const char *a1, int64_t l1) {
+    if (!ctx) return NULL;
+    const char *argv[2] = { a0, a1 };
+    size_t lens[2] = { (size_t)l0, (size_t)l1 };
+    return valkeyCommandArgv((valkeyContext *)ctx, 2, argv, lens);
+}
+
+void *avant_redis_command3(void *ctx, const char *a0, int64_t l0, const char *a1, int64_t l1, const char *a2, int64_t l2) {
+    if (!ctx) return NULL;
+    const char *argv[3] = { a0, a1, a2 };
+    size_t lens[3] = { (size_t)l0, (size_t)l1, (size_t)l2 };
+    return valkeyCommandArgv((valkeyContext *)ctx, 3, argv, lens);
+}
+
+int32_t avant_redis_append2(void *ctx, const char *a0, int64_t l0, const char *a1, int64_t l1) {
+    if (!ctx) return -1;
+    const char *argv[2] = { a0, a1 };
+    size_t lens[2] = { (size_t)l0, (size_t)l1 };
+    return (int32_t)valkeyAppendCommandArgv((valkeyContext *)ctx, 2, argv, lens);
+}
+
+int32_t avant_redis_append3(void *ctx, const char *a0, int64_t l0, const char *a1, int64_t l1, const char *a2, int64_t l2) {
+    if (!ctx) return -1;
+    const char *argv[3] = { a0, a1, a2 };
+    size_t lens[3] = { (size_t)l0, (size_t)l1, (size_t)l2 };
+    return (int32_t)valkeyAppendCommandArgv((valkeyContext *)ctx, 3, argv, lens);
+}
+
 void *avant_redis_command_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
     if (!ctx) return NULL;
     int argc = 0;
+    const char *s_argv[AVANT_REDIS_STACK_ARGC];
+    size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
-    if (unpack_argv(pack, pack_len, &argc, &argv, &lens) != 0) return NULL;
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) return NULL;
     void *reply = valkeyCommandArgv((valkeyContext *)ctx, argc, argv, lens);
-    free(argv);
-    free(lens);
+    if (argv != s_argv) { free(argv); free(lens); }
     return reply;
 }
 
 int32_t avant_redis_append_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
     if (!ctx) return -1;
     int argc = 0;
+    const char *s_argv[AVANT_REDIS_STACK_ARGC];
+    size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
-    if (unpack_argv(pack, pack_len, &argc, &argv, &lens) != 0) return -1;
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) return -1;
     int rc = valkeyAppendCommandArgv((valkeyContext *)ctx, argc, argv, lens);
-    free(argv);
-    free(lens);
+    if (argv != s_argv) { free(argv); free(lens); }
     return (int32_t)rc;
+}
+
+void *avant_redis_get_reply_buffered(void *ctx) {
+    if (!ctx) return NULL;
+    void *reply = NULL;
+    if (valkeyGetReplyFromReader((valkeyContext *)ctx, &reply) != VALKEY_OK) return NULL;
+    return reply;
 }
 
 void *avant_redis_get_reply(void *ctx) {
@@ -214,24 +267,26 @@ const char *avant_redis_cluster_errstr(void *ctx) {
 void *avant_redis_cluster_command_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
     if (!ctx) return NULL;
     int argc = 0;
+    const char *s_argv[AVANT_REDIS_STACK_ARGC];
+    size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
-    if (unpack_argv(pack, pack_len, &argc, &argv, &lens) != 0) return NULL;
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) return NULL;
     void *reply = valkeyClusterCommandArgv((valkeyClusterContext *)ctx, argc, argv, lens);
-    free(argv);
-    free(lens);
+    if (argv != s_argv) { free(argv); free(lens); }
     return reply;
 }
 
 int32_t avant_redis_cluster_append_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
     if (!ctx) return -1;
     int argc = 0;
+    const char *s_argv[AVANT_REDIS_STACK_ARGC];
+    size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
-    if (unpack_argv(pack, pack_len, &argc, &argv, &lens) != 0) return -1;
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) return -1;
     int rc = valkeyClusterAppendCommandArgv((valkeyClusterContext *)ctx, argc, argv, lens);
-    free(argv);
-    free(lens);
+    if (argv != s_argv) { free(argv); free(lens); }
     return (int32_t)rc;
 }
 
@@ -429,9 +484,11 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
         return NULL;
     }
     int argc = 0;
+    const char *s_argv[AVANT_REDIS_STACK_ARGC];
+    size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
-    if (unpack_argv(pack, pack_len, &argc, &argv, &lens) != 0) {
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
         set_err("invalid command arguments");
         return NULL;
     }
@@ -440,8 +497,7 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
     AvantRedisPool *p = g_pools[pool_id];
     if (!p) {
         pthread_mutex_unlock(&g_pools_mu);
-        free(argv);
-        free(lens);
+        if (argv != s_argv) { free(argv); free(lens); }
         set_err("pool closed");
         return NULL;
     }
@@ -463,8 +519,7 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
     }
     if (p->closed) {
         pthread_mutex_unlock(&p->mu);
-        free(argv);
-        free(lens);
+        if (argv != s_argv) { free(argv); free(lens); }
         set_err("pool closed");
         return NULL;
     }
@@ -489,8 +544,7 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
             c = NULL;
         }
     }
-    free(argv);
-    free(lens);
+    if (argv != s_argv) { free(argv); free(lens); }
 
     pthread_mutex_lock(&p->mu);
     p->active_count--;
