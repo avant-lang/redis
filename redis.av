@@ -169,14 +169,29 @@ fn decode_items(r: Ptr(Void)): Array(Reply) | RedisError {
   items
 }
 
+fn decode_status_str(p: Ptr(UInt8)?, n: Int): String {
+  if ffi.c_str_eq_n(p, n, "OK") {
+    return "OK"
+  }
+  if ffi.c_str_eq_n(p, n, "PONG") {
+    return "PONG"
+  }
+  if ffi.c_str_eq_n(p, n, "QUEUED") {
+    return "QUEUED"
+  }
+  String.from_c(p, n)
+}
+
 fn decode_reply(r: Ptr(Void)): Reply | RedisError {
   t = ValkeyC.avant_redis_reply_type(r).to_i()
   switch t {
     case reply_string {
-      Reply.str(String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r)))
+      n = ValkeyC.avant_redis_reply_len(r)
+      s = if n == 0 { "" } else { String.from_c(ValkeyC.avant_redis_reply_str(r), n) }
+      Reply.str(s)
     }
     case reply_status {
-      Reply.status(String.from_c(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r)))
+      Reply.status(decode_status_str(ValkeyC.avant_redis_reply_str(r), ValkeyC.avant_redis_reply_len(r)))
     }
     case reply_integer {
       Reply.int_val(ValkeyC.avant_redis_reply_int(r))
