@@ -1,5 +1,6 @@
 // Valkey / Redis client for Avant backed by vendored libvalkey (standalone + Cluster + RESP3).
 // All blocking network calls release the GC safepoint via `blocking`.
+import std.ffi
 import std.gc
 
 lib ValkeyC {
@@ -14,8 +15,8 @@ lib ValkeyC {
   fun blocking avant_redis_command3(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int, a2: String, l2: Int): Ptr(Void)?
   fun avant_redis_append2(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int): Int32
   fun avant_redis_append3(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int, a2: String, l2: Int): Int32
-  fun blocking avant_redis_command_packed(ctx: Ptr(Void), pack: String, pack_len: Int): Ptr(Void)?
-  fun avant_redis_append_packed(ctx: Ptr(Void), pack: String, pack_len: Int): Int32
+  fun blocking avant_redis_command_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
+  fun avant_redis_append_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Int32
   fun avant_redis_get_reply_buffered(ctx: Ptr(Void)): Ptr(Void)?
   fun blocking avant_redis_get_reply(ctx: Ptr(Void)): Ptr(Void)?
 
@@ -23,8 +24,8 @@ lib ValkeyC {
   fun avant_redis_cluster_set_timeout(ctx: Ptr(Void), timeout_ms: Int): Int32
   fun avant_redis_cluster_free(ctx: Ptr(Void))
   fun avant_redis_cluster_errstr(ctx: Ptr(Void)): Ptr(UInt8)
-  fun blocking avant_redis_cluster_command_packed(ctx: Ptr(Void), pack: String, pack_len: Int): Ptr(Void)?
-  fun avant_redis_cluster_append_packed(ctx: Ptr(Void), pack: String, pack_len: Int): Int32
+  fun blocking avant_redis_cluster_command_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
+  fun avant_redis_cluster_append_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Int32
   fun blocking avant_redis_cluster_get_reply(ctx: Ptr(Void)): Ptr(Void)?
   fun avant_redis_cluster_reset(ctx: Ptr(Void))
   fun blocking avant_redis_cluster_update_slotmap(ctx: Ptr(Void)): Int32
@@ -41,7 +42,7 @@ lib ValkeyC {
 
   fun blocking avant_redis_pool_new(host: String, port: Int32, timeout_ms: Int, max_conns: Int32): Int
   fun blocking avant_redis_pool_close(pool_id: Int)
-  fun blocking avant_redis_pool_command_packed(pool_id: Int, pack: String, pack_len: Int): Ptr(Void)?
+  fun blocking avant_redis_pool_command_packed(pool_id: Int, pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
 }
 
 const reply_string = 1
@@ -452,7 +453,9 @@ pub class Client: Commands {
       ValkeyC.avant_redis_command1(c, a0, a0.size)
     } else {
       packed = pack_args(args)
-      ValkeyC.avant_redis_command_packed(c, packed.to_s(), packed.size)
+      ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Ptr(Void)? {
+        ValkeyC.avant_redis_command_packed(c, ptr, plen)
+      })
     }
     if r = reply_ptr {
       defer ValkeyC.avant_redis_reply_free(r)
@@ -519,7 +522,9 @@ pub class Client: Commands {
         _ = ValkeyC.avant_redis_append3(c, a0, a0.size, a1, a1.size, a2, a2.size)
       } else {
         packed = pack_args(cmd)
-        _ = ValkeyC.avant_redis_append_packed(c, packed.to_s(), packed.size)
+        _ = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Int32 {
+          ValkeyC.avant_redis_append_packed(c, ptr, plen)
+        })
       }
     }
     out: Array(Reply) = []
@@ -605,7 +610,10 @@ pub class ClusterClient: Commands {
         return RedisError { msg: "empty command" }
       }
       packed = pack_args(args)
-      if r = ValkeyC.avant_redis_cluster_command_packed(c, packed.to_s(), packed.size) {
+      reply_ptr = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Ptr(Void)? {
+        ValkeyC.avant_redis_cluster_command_packed(c, ptr, plen)
+      })
+      if r = reply_ptr {
         defer ValkeyC.avant_redis_reply_free(r)
         return decode_reply(r)
       }
@@ -622,11 +630,15 @@ pub class ClusterClient: Commands {
           return RedisError { msg: "empty command in pipeline" }
         }
         packed = pack_args(cmd)
-        if ValkeyC.avant_redis_cluster_append_packed(c, packed.to_s(), packed.size).to_i() != 0 {
+        rc = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Int32 {
+          ValkeyC.avant_redis_cluster_append_packed(c, ptr, plen)
+        })
+        if rc.to_i() != 0 {
           return RedisError { msg: String.from_c(ValkeyC.avant_redis_cluster_errstr(c)) }
         }
       }
       out: Array(Reply) = []
+      out.reserve(cmds.size)
       for i in 0..cmds.size {
         if r = ValkeyC.avant_redis_cluster_get_reply(c) {
           defer ValkeyC.avant_redis_reply_free(r)
@@ -682,7 +694,11 @@ pub const class Pool: Commands {
       return RedisError { msg: "empty command" }
     }
     packed = pack_args(args)
-    if r = ValkeyC.avant_redis_pool_command_packed(self.id, packed.to_s(), packed.size) {
+    pid = self.id
+    reply_ptr = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Ptr(Void)? {
+      ValkeyC.avant_redis_pool_command_packed(pid, ptr, plen)
+    })
+    if r = reply_ptr {
       defer ValkeyC.avant_redis_reply_free(r)
       return decode_reply(r)
     }
