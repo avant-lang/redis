@@ -390,6 +390,9 @@ static valkeyContext *pool_dial(AvantRedisPool *p) {
         valkeyFree(c);
         return NULL;
     }
+    if (p->timeout_ms > 0) {
+        valkeySetTimeout(c, ms_to_tv(p->timeout_ms));
+    }
     valkeySetPushCallback(c, NULL);
     return c;
 }
@@ -407,9 +410,14 @@ int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms,
     pthread_mutex_init(&p->mu, NULL);
     pthread_cond_init(&p->cv, NULL);
     size_t hlen = strlen(host);
-    if (hlen >= sizeof(p->host)) hlen = sizeof(p->host) - 1;
-    memcpy(p->host, host, hlen);
-    p->host[hlen] = '\0';
+    if (hlen >= sizeof(p->host)) {
+        pthread_cond_destroy(&p->cv);
+        pthread_mutex_destroy(&p->mu);
+        free(p);
+        set_err("redis host name too long");
+        return 0;
+    }
+    memcpy(p->host, host, hlen + 1);
     p->port = port;
     p->timeout_ms = timeout_ms;
     p->max_conns = max_conns;
