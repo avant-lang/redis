@@ -367,12 +367,15 @@ typedef struct {
     int32_t max_conns;
     int32_t idle_count;
     int32_t active_count;
+    int32_t waiters;
     int32_t closed;
+    uint64_t gen;
     valkeyContext **idle;
 } AvantRedisPool;
 
 static pthread_mutex_t g_pools_mu = PTHREAD_MUTEX_INITIALIZER;
 static AvantRedisPool *g_pools[AVANT_REDIS_MAX_POOLS];
+static uint64_t g_pool_gen = 1;
 
 static valkeyContext *pool_dial(AvantRedisPool *p) {
     valkeyContext *c = (p->timeout_ms > 0)
@@ -433,8 +436,9 @@ int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms,
     int64_t slot = 0;
     for (int i = 1; i < AVANT_REDIS_MAX_POOLS; i++) {
         if (!g_pools[i]) {
+            p->gen = g_pool_gen++;
             g_pools[i] = p;
-            slot = (int64_t)i;
+            slot = (int64_t)((p->gen << 8) | (uint64_t)i);
             break;
         }
     }
@@ -453,12 +457,18 @@ int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms,
 }
 
 void avant_redis_pool_close(int64_t pool_id) {
-    if (pool_id <= 0 || pool_id >= AVANT_REDIS_MAX_POOLS) return;
+    if (pool_id <= 0) return;
+    int slot = (int)(pool_id & 0xff);
+    uint64_t gen = (uint64_t)pool_id >> 8;
+    if (slot <= 0 || slot >= AVANT_REDIS_MAX_POOLS || gen == 0) return;
     pthread_mutex_lock(&g_pools_mu);
-    AvantRedisPool *p = g_pools[pool_id];
-    g_pools[pool_id] = NULL;
+    AvantRedisPool *p = g_pools[slot];
+    if (!p || p->gen != gen) {
+        pthread_mutex_unlock(&g_pools_mu);
+        return;
+    }
+    g_pools[slot] = NULL;
     pthread_mutex_unlock(&g_pools_mu);
-    if (!p) return;
 
     pthread_mutex_lock(&p->mu);
     p->closed = 1;
@@ -467,7 +477,7 @@ void avant_redis_pool_close(int64_t pool_id) {
     }
     p->idle_count = 0;
     pthread_cond_broadcast(&p->cv);
-    while (p->active_count > 0) {
+    while (p->active_count > 0 || p->waiters > 0) {
         pthread_cond_wait(&p->cv, &p->mu);
     }
     pthread_mutex_unlock(&p->mu);
@@ -479,7 +489,9 @@ void avant_redis_pool_close(int64_t pool_id) {
 }
 
 void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int64_t pack_len) {
-    if (pool_id <= 0 || pool_id >= AVANT_REDIS_MAX_POOLS) {
+    int slot = (int)(pool_id & 0xff);
+    uint64_t gen = (uint64_t)pool_id >> 8;
+    if (pool_id <= 0 || slot <= 0 || slot >= AVANT_REDIS_MAX_POOLS || gen == 0) {
         set_err("pool closed");
         return NULL;
     }
@@ -494,8 +506,8 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
     }
 
     pthread_mutex_lock(&g_pools_mu);
-    AvantRedisPool *p = g_pools[pool_id];
-    if (!p) {
+    AvantRedisPool *p = g_pools[slot];
+    if (!p || p->gen != gen) {
         pthread_mutex_unlock(&g_pools_mu);
         if (argv != s_argv) { free(argv); free(lens); }
         set_err("pool closed");
@@ -515,9 +527,14 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
             p->active_count++;
             break;
         }
+        p->waiters++;
         pthread_cond_wait(&p->cv, &p->mu);
+        p->waiters--;
     }
     if (p->closed) {
+        if (p->active_count == 0 && p->waiters == 0) {
+            pthread_cond_broadcast(&p->cv);
+        }
         pthread_mutex_unlock(&p->mu);
         if (argv != s_argv) { free(argv); free(lens); }
         set_err("pool closed");
@@ -555,7 +572,11 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
             p->idle[p->idle_count++] = c;
         }
     }
-    pthread_cond_signal(&p->cv);
+    if (p->closed) {
+        pthread_cond_broadcast(&p->cv);
+    } else {
+        pthread_cond_signal(&p->cv);
+    }
     pthread_mutex_unlock(&p->mu);
 
     return reply;

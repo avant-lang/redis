@@ -522,40 +522,60 @@ pub class Client: Commands {
   pub fn pipeline(cmds: Array(Array(String))): Array(Reply) | RedisError {
     c = self.ctx ?? return RedisError { msg: "connection closed" }
     for cmd in cmds {
-      n = cmd.size
-      if n == 0 {
+      if cmd.size == 0 {
         return RedisError { msg: "empty command in pipeline" }
       }
+    }
+    appended = 0
+    for cmd in cmds {
+      n = cmd.size
+      rc: Int32 = 0
       if n == 2 {
         a0 = cmd[0]
         a1 = cmd[1]
-        _ = ValkeyC.avant_redis_append2(c, a0, a0.size, a1, a1.size)
+        rc = ValkeyC.avant_redis_append2(c, a0, a0.size, a1, a1.size)
       } else if n == 3 {
         a0 = cmd[0]
         a1 = cmd[1]
         a2 = cmd[2]
-        _ = ValkeyC.avant_redis_append3(c, a0, a0.size, a1, a1.size, a2, a2.size)
+        rc = ValkeyC.avant_redis_append3(c, a0, a0.size, a1, a1.size, a2, a2.size)
       } else {
         packed = pack_args(cmd)
-        _ = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Int32 {
+        rc = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Int32 {
           ValkeyC.avant_redis_append_packed(c, ptr, plen)
         })
       }
+      if rc != 0 {
+        self.close()
+        return RedisError { msg: "pipeline append failed" }
+      }
+      appended += 1
     }
     out: Array(Reply) = []
-    out.reserve(cmds.size)
-    for i in 0..cmds.size {
-      if r = ValkeyC.avant_redis_get_reply_buffered(c) {
-        defer ValkeyC.avant_redis_reply_free(r)
-        dec = decode_reply(r)?
-        out.push(dec)
-      } else if r = ValkeyC.avant_redis_get_reply(c) {
-        defer ValkeyC.avant_redis_reply_free(r)
-        dec = decode_reply(r)?
-        out.push(dec)
-      } else {
-        return RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+    out.reserve(appended)
+    first_err: RedisError? = nil
+    for i in 0..appended {
+      r_opt = ValkeyC.avant_redis_get_reply_buffered(c)
+      if r_opt.is_nil() {
+        r_opt = ValkeyC.avant_redis_get_reply(c)
       }
+      if r = r_opt {
+        defer ValkeyC.avant_redis_reply_free(r)
+        if dec = decode_reply(r) {
+          out.push(dec)
+        } else err {
+          if first_err.is_nil() {
+            first_err = err
+          }
+        }
+      } else {
+        msg = String.from_c(ValkeyC.avant_redis_errstr(c))
+        self.close()
+        return RedisError { msg: msg }
+      }
+    }
+    if err = first_err {
+      return err
     }
     out
   }
