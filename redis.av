@@ -37,7 +37,7 @@ lib ValkeyC {
   fun avant_redis_reply_str(r: Ptr(Void)): Ptr(UInt8)
   fun avant_redis_reply_len(r: Ptr(Void)): Int
   fun avant_redis_reply_elements(r: Ptr(Void)): Int
-  fun avant_redis_reply_element(r: Ptr(Void), idx: Int): Ptr(Void)
+  fun avant_redis_reply_element(r: Ptr(Void), idx: Int): Ptr(Void)?
   fun avant_redis_reply_free(r: Ptr(Void))
 
   fun blocking avant_redis_pool_new(host: String, port: Int32, timeout_ms: Int, max_conns: Int32): Int
@@ -162,9 +162,12 @@ fn decode_items(r: Ptr(Void)): Array(Reply) | RedisError {
   items: Array(Reply) = []
   items.reserve(n)
   for i in 0..n {
-    sub = ValkeyC.avant_redis_reply_element(r, i)
-    dec = decode_reply(sub)?
-    items.push(dec)
+    if sub = ValkeyC.avant_redis_reply_element(r, i) {
+      dec = decode_reply(sub)?
+      items.push(dec)
+    } else {
+      items.push(Reply.nil_val)
+    }
   }
   items
 }

@@ -1,5 +1,6 @@
 #include <valkey/valkey.h>
 #include <valkey/cluster.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -23,9 +24,110 @@ const char *avant_redis_last_err(void) {
 static struct timeval ms_to_tv(int64_t ms) {
     struct timeval tv;
     if (ms < 0) ms = 0;
+    if (ms > 3153600000000LL) ms = 3153600000000LL;
     tv.tv_sec = (time_t)(ms / 1000);
     tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
     return tv;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    valkeyContext *c;
+    int refcount;
+    int closed;
+} AvantRedisConn;
+
+typedef struct {
+    pthread_mutex_t mu;
+    valkeyClusterContext *cc;
+    int refcount;
+    int closed;
+} AvantRedisCluster;
+
+static AvantRedisConn *conn_wrap(valkeyContext *c) {
+    AvantRedisConn *h = (AvantRedisConn *)calloc(1, sizeof(AvantRedisConn));
+    if (!h) {
+        valkeyFree(c);
+        set_err("out of memory allocating connection handle");
+        return NULL;
+    }
+    pthread_mutex_init(&h->mu, NULL);
+    h->c = c;
+    h->refcount = 1;
+    h->closed = 0;
+    return h;
+}
+
+static valkeyContext *conn_acquire(AvantRedisConn *h) {
+    if (!h) return NULL;
+    pthread_mutex_lock(&h->mu);
+    if (h->closed || !h->c) {
+        pthread_mutex_unlock(&h->mu);
+        set_err("connection closed");
+        return NULL;
+    }
+    h->refcount += 1;
+    valkeyContext *c = h->c;
+    pthread_mutex_unlock(&h->mu);
+    return c;
+}
+
+static void conn_release(AvantRedisConn *h) {
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    h->refcount -= 1;
+    int destroy = (h->refcount == 0);
+    valkeyContext *c = destroy ? h->c : NULL;
+    if (destroy) h->c = NULL;
+    pthread_mutex_unlock(&h->mu);
+    if (destroy) {
+        if (c) valkeyFree(c);
+        pthread_mutex_destroy(&h->mu);
+        free(h);
+    }
+}
+
+static AvantRedisCluster *cluster_wrap(valkeyClusterContext *cc) {
+    AvantRedisCluster *h = (AvantRedisCluster *)calloc(1, sizeof(AvantRedisCluster));
+    if (!h) {
+        valkeyClusterFree(cc);
+        set_err("out of memory allocating cluster handle");
+        return NULL;
+    }
+    pthread_mutex_init(&h->mu, NULL);
+    h->cc = cc;
+    h->refcount = 1;
+    h->closed = 0;
+    return h;
+}
+
+static valkeyClusterContext *cluster_acquire(AvantRedisCluster *h) {
+    if (!h) return NULL;
+    pthread_mutex_lock(&h->mu);
+    if (h->closed || !h->cc) {
+        pthread_mutex_unlock(&h->mu);
+        set_err("cluster connection closed");
+        return NULL;
+    }
+    h->refcount += 1;
+    valkeyClusterContext *cc = h->cc;
+    pthread_mutex_unlock(&h->mu);
+    return cc;
+}
+
+static void cluster_release(AvantRedisCluster *h) {
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    h->refcount -= 1;
+    int destroy = (h->refcount == 0);
+    valkeyClusterContext *cc = destroy ? h->cc : NULL;
+    if (destroy) h->cc = NULL;
+    pthread_mutex_unlock(&h->mu);
+    if (destroy) {
+        if (cc) valkeyClusterFree(cc);
+        pthread_mutex_destroy(&h->mu);
+        free(h);
+    }
 }
 
 /* ---- Standalone Client ---- */
@@ -45,7 +147,7 @@ void *avant_redis_connect(const char *host, int32_t port, int64_t timeout_ms) {
     }
     valkeySetPushCallback(c, NULL);
     g_last_err[0] = '\0';
-    return c;
+    return conn_wrap(c);
 }
 
 void *avant_redis_connect_unix(const char *path, int64_t timeout_ms) {
@@ -63,7 +165,7 @@ void *avant_redis_connect_unix(const char *path, int64_t timeout_ms) {
     }
     valkeySetPushCallback(c, NULL);
     g_last_err[0] = '\0';
-    return c;
+    return conn_wrap(c);
 }
 
 int32_t avant_redis_set_timeout(void *ctx, int64_t timeout_ms) {
@@ -75,19 +177,36 @@ int32_t avant_redis_set_timeout(void *ctx, int64_t timeout_ms) {
         set_err("invalid timeout");
         return -1;
     }
-    int rc = valkeySetTimeout((valkeyContext *)ctx, ms_to_tv(timeout_ms));
-    if (rc != VALKEY_OK) set_err(((valkeyContext *)ctx)->errstr);
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return -1;
+    int rc = valkeySetTimeout(c, ms_to_tv(timeout_ms));
+    if (rc != VALKEY_OK) set_err(c->errstr);
+    conn_release(h);
     return (int32_t)rc;
 }
 
 void avant_redis_free(void *ctx) {
-    if (ctx) valkeyFree((valkeyContext *)ctx);
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    if (h->closed) {
+        pthread_mutex_unlock(&h->mu);
+        return;
+    }
+    h->closed = 1;
+    pthread_mutex_unlock(&h->mu);
+    conn_release(h);
 }
 
 const char *avant_redis_errstr(void *ctx) {
     if (!ctx) return "connection closed";
-    valkeyContext *c = (valkeyContext *)ctx;
-    return c->err ? c->errstr : g_last_err;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return g_last_err;
+    if (c->err) set_err(c->errstr);
+    conn_release(h);
+    return g_last_err;
 }
 
 #define AVANT_REDIS_STACK_ARGC 16
@@ -137,78 +256,127 @@ static int unpack_argv_buf(const uint8_t *pack, int64_t pack_len, int *out_argc,
 }
 
 void *avant_redis_command1(void *ctx, const char *a0, int64_t l0) {
-    if (!ctx) return NULL;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return NULL;
     const char *argv[1] = { a0 };
     size_t lens[1] = { (size_t)l0 };
-    return valkeyCommandArgv((valkeyContext *)ctx, 1, argv, lens);
+    void *reply = valkeyCommandArgv(c, 1, argv, lens);
+    if (!reply && c->err) set_err(c->errstr);
+    conn_release(h);
+    return reply;
 }
 
 void *avant_redis_command2(void *ctx, const char *a0, int64_t l0, const char *a1, int64_t l1) {
-    if (!ctx) return NULL;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return NULL;
     const char *argv[2] = { a0, a1 };
     size_t lens[2] = { (size_t)l0, (size_t)l1 };
-    return valkeyCommandArgv((valkeyContext *)ctx, 2, argv, lens);
+    void *reply = valkeyCommandArgv(c, 2, argv, lens);
+    if (!reply && c->err) set_err(c->errstr);
+    conn_release(h);
+    return reply;
 }
 
 void *avant_redis_command3(void *ctx, const char *a0, int64_t l0, const char *a1, int64_t l1, const char *a2, int64_t l2) {
-    if (!ctx) return NULL;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return NULL;
     const char *argv[3] = { a0, a1, a2 };
     size_t lens[3] = { (size_t)l0, (size_t)l1, (size_t)l2 };
-    return valkeyCommandArgv((valkeyContext *)ctx, 3, argv, lens);
+    void *reply = valkeyCommandArgv(c, 3, argv, lens);
+    if (!reply && c->err) set_err(c->errstr);
+    conn_release(h);
+    return reply;
 }
 
 int32_t avant_redis_append2(void *ctx, const char *a0, int64_t l0, const char *a1, int64_t l1) {
-    if (!ctx) return -1;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return -1;
     const char *argv[2] = { a0, a1 };
     size_t lens[2] = { (size_t)l0, (size_t)l1 };
-    return (int32_t)valkeyAppendCommandArgv((valkeyContext *)ctx, 2, argv, lens);
+    int rc = valkeyAppendCommandArgv(c, 2, argv, lens);
+    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    conn_release(h);
+    return (int32_t)rc;
 }
 
 int32_t avant_redis_append3(void *ctx, const char *a0, int64_t l0, const char *a1, int64_t l1, const char *a2, int64_t l2) {
-    if (!ctx) return -1;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return -1;
     const char *argv[3] = { a0, a1, a2 };
     size_t lens[3] = { (size_t)l0, (size_t)l1, (size_t)l2 };
-    return (int32_t)valkeyAppendCommandArgv((valkeyContext *)ctx, 3, argv, lens);
+    int rc = valkeyAppendCommandArgv(c, 3, argv, lens);
+    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    conn_release(h);
+    return (int32_t)rc;
 }
 
 void *avant_redis_command_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
-    if (!ctx) return NULL;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return NULL;
     int argc = 0;
     const char *s_argv[AVANT_REDIS_STACK_ARGC];
     size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
-    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) return NULL;
-    void *reply = valkeyCommandArgv((valkeyContext *)ctx, argc, argv, lens);
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
+        conn_release(h);
+        set_err("invalid command arguments");
+        return NULL;
+    }
+    void *reply = valkeyCommandArgv(c, argc, argv, lens);
     if (argv != s_argv) { free(argv); free(lens); }
+    if (!reply && c->err) set_err(c->errstr);
+    conn_release(h);
     return reply;
 }
 
 int32_t avant_redis_append_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
-    if (!ctx) return -1;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return -1;
     int argc = 0;
     const char *s_argv[AVANT_REDIS_STACK_ARGC];
     size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
-    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) return -1;
-    int rc = valkeyAppendCommandArgv((valkeyContext *)ctx, argc, argv, lens);
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
+        conn_release(h);
+        set_err("invalid command arguments");
+        return -1;
+    }
+    int rc = valkeyAppendCommandArgv(c, argc, argv, lens);
     if (argv != s_argv) { free(argv); free(lens); }
+    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    conn_release(h);
     return (int32_t)rc;
 }
 
 void *avant_redis_get_reply_buffered(void *ctx) {
-    if (!ctx) return NULL;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return NULL;
     void *reply = NULL;
-    if (valkeyGetReplyFromReader((valkeyContext *)ctx, &reply) != VALKEY_OK) return NULL;
-    return reply;
+    int rc = valkeyGetReplyFromReader(c, &reply);
+    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    conn_release(h);
+    return rc == VALKEY_OK ? reply : NULL;
 }
 
 void *avant_redis_get_reply(void *ctx) {
-    if (!ctx) return NULL;
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return NULL;
     void *reply = NULL;
-    if (valkeyGetReply((valkeyContext *)ctx, &reply) != VALKEY_OK) return NULL;
-    return reply;
+    int rc = valkeyGetReply(c, &reply);
+    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    conn_release(h);
+    return rc == VALKEY_OK ? reply : NULL;
 }
 
 /* ---- Cluster Client ---- */
@@ -237,7 +405,7 @@ void *avant_redis_cluster_connect(const char *initial_nodes, int64_t timeout_ms,
         return NULL;
     }
     g_last_err[0] = '\0';
-    return cc;
+    return cluster_wrap(cc);
 }
 
 int32_t avant_redis_cluster_set_timeout(void *ctx, int64_t timeout_ms) {
@@ -249,56 +417,97 @@ int32_t avant_redis_cluster_set_timeout(void *ctx, int64_t timeout_ms) {
         set_err("invalid timeout");
         return -1;
     }
-    int rc = valkeyClusterSetOptionTimeout((valkeyClusterContext *)ctx, ms_to_tv(timeout_ms));
-    if (rc != VALKEY_OK) set_err(((valkeyClusterContext *)ctx)->errstr);
+    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
+    valkeyClusterContext *cc = cluster_acquire(h);
+    if (!cc) return -1;
+    int rc = valkeyClusterSetOptionTimeout(cc, ms_to_tv(timeout_ms));
+    if (rc != VALKEY_OK) set_err(cc->errstr);
+    cluster_release(h);
     return (int32_t)rc;
 }
 
 void avant_redis_cluster_free(void *ctx) {
-    if (ctx) valkeyClusterFree((valkeyClusterContext *)ctx);
+    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    if (h->closed) {
+        pthread_mutex_unlock(&h->mu);
+        return;
+    }
+    h->closed = 1;
+    pthread_mutex_unlock(&h->mu);
+    cluster_release(h);
 }
 
 const char *avant_redis_cluster_errstr(void *ctx) {
     if (!ctx) return "cluster connection closed";
-    valkeyClusterContext *cc = (valkeyClusterContext *)ctx;
-    return cc->err ? cc->errstr : g_last_err;
+    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
+    valkeyClusterContext *cc = cluster_acquire(h);
+    if (!cc) return g_last_err;
+    if (cc->err) set_err(cc->errstr);
+    cluster_release(h);
+    return g_last_err;
 }
 
 void *avant_redis_cluster_command_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
-    if (!ctx) return NULL;
+    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
+    valkeyClusterContext *cc = cluster_acquire(h);
+    if (!cc) return NULL;
     int argc = 0;
     const char *s_argv[AVANT_REDIS_STACK_ARGC];
     size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
-    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) return NULL;
-    void *reply = valkeyClusterCommandArgv((valkeyClusterContext *)ctx, argc, argv, lens);
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
+        cluster_release(h);
+        set_err("invalid command arguments");
+        return NULL;
+    }
+    void *reply = valkeyClusterCommandArgv(cc, argc, argv, lens);
     if (argv != s_argv) { free(argv); free(lens); }
+    if (!reply && cc->err) set_err(cc->errstr);
+    cluster_release(h);
     return reply;
 }
 
 int32_t avant_redis_cluster_append_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
-    if (!ctx) return -1;
+    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
+    valkeyClusterContext *cc = cluster_acquire(h);
+    if (!cc) return -1;
     int argc = 0;
     const char *s_argv[AVANT_REDIS_STACK_ARGC];
     size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
-    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) return -1;
-    int rc = valkeyClusterAppendCommandArgv((valkeyClusterContext *)ctx, argc, argv, lens);
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
+        cluster_release(h);
+        set_err("invalid command arguments");
+        return -1;
+    }
+    int rc = valkeyClusterAppendCommandArgv(cc, argc, argv, lens);
     if (argv != s_argv) { free(argv); free(lens); }
+    if (rc != VALKEY_OK && cc->err) set_err(cc->errstr);
+    cluster_release(h);
     return (int32_t)rc;
 }
 
 void *avant_redis_cluster_get_reply(void *ctx) {
-    if (!ctx) return NULL;
+    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
+    valkeyClusterContext *cc = cluster_acquire(h);
+    if (!cc) return NULL;
     void *reply = NULL;
-    if (valkeyClusterGetReply((valkeyClusterContext *)ctx, &reply) != VALKEY_OK) return NULL;
-    return reply;
+    int rc = valkeyClusterGetReply(cc, &reply);
+    if (rc != VALKEY_OK && cc->err) set_err(cc->errstr);
+    cluster_release(h);
+    return rc == VALKEY_OK ? reply : NULL;
 }
 
 void avant_redis_cluster_reset(void *ctx) {
-    if (ctx) valkeyClusterReset((valkeyClusterContext *)ctx);
+    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
+    valkeyClusterContext *cc = cluster_acquire(h);
+    if (!cc) return;
+    valkeyClusterReset(cc);
+    cluster_release(h);
 }
 
 int32_t avant_redis_cluster_update_slotmap(void *ctx) {
@@ -306,8 +515,12 @@ int32_t avant_redis_cluster_update_slotmap(void *ctx) {
         set_err("cluster connection closed");
         return -1;
     }
-    int rc = valkeyClusterUpdateSlotmap((valkeyClusterContext *)ctx);
-    if (rc != VALKEY_OK) set_err(((valkeyClusterContext *)ctx)->errstr);
+    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
+    valkeyClusterContext *cc = cluster_acquire(h);
+    if (!cc) return -1;
+    int rc = valkeyClusterUpdateSlotmap(cc);
+    if (rc != VALKEY_OK) set_err(cc->errstr);
+    cluster_release(h);
     return (int32_t)rc;
 }
 
@@ -331,7 +544,9 @@ double avant_redis_reply_dval(void *r) {
 }
 
 const uint8_t *avant_redis_reply_str(void *r) {
-    return r ? (const uint8_t *)((valkeyReply *)r)->str : NULL;
+    if (!r) return (const uint8_t *)"";
+    const char *s = ((valkeyReply *)r)->str;
+    return s ? (const uint8_t *)s : (const uint8_t *)"";
 }
 
 int64_t avant_redis_reply_len(void *r) {
@@ -550,13 +765,17 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
     }
     pthread_mutex_unlock(&p->mu);
 
+    int from_idle = (c != NULL);
     if (!c) {
         c = pool_dial(p);
     }
     void *reply = NULL;
     if (c) {
+        errno = 0;
         reply = valkeyCommandArgv(c, argc, argv, lens);
-        if (!reply && c->err) {
+        if (!reply && c->err && from_idle &&
+            (c->err == VALKEY_ERR_EOF ||
+             (c->err == VALKEY_ERR_IO && (errno == ECONNRESET || errno == EPIPE)))) {
             valkeyFree(c);
             c = pool_dial(p);
             if (c) {
