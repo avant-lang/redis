@@ -919,6 +919,25 @@ lb.close()
       } else e {
         t.check(false, e.message())
       }
+
+      // Embedded NUL rejection and binary-safe slot_for_key
+      nul_host = "127.0.0.1${chr(0)}.example.com"
+      if _ = redis.connect(nul_host, port, 500) {
+        t.check(false, "connect NUL host expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "connect NUL host rejected")
+      }
+      if _ = redis.connect_unix("/tmp/a${chr(0)}b.sock", 500) {
+        t.check(false, "connect_unix NUL path expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "connect_unix NUL path rejected")
+      }
+      if _ = redis.Pool.connect(nul_host, port, 500, 2) {
+        t.check(false, "Pool.connect NUL host expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "Pool.connect NUL host rejected")
+      }
+      t.check(redis.slot_for_key("prefix${chr(0)}{foo}") == redis.slot_for_key("foo"), "binary-safe slot_for_key honors hash tag after NUL")
       nil
     })
 
