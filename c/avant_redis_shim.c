@@ -133,6 +133,10 @@ static void cluster_release(AvantRedisCluster *h) {
 /* ---- Standalone Client ---- */
 
 void *avant_redis_connect(const char *host, int32_t port, int64_t timeout_ms) {
+    if (timeout_ms < 0) {
+        set_err("invalid timeout");
+        return NULL;
+    }
     valkeyContext *c = (timeout_ms > 0)
         ? valkeyConnectWithTimeout(host, (int)port, ms_to_tv(timeout_ms))
         : valkeyConnect(host, (int)port);
@@ -151,6 +155,10 @@ void *avant_redis_connect(const char *host, int32_t port, int64_t timeout_ms) {
 }
 
 void *avant_redis_connect_unix(const char *path, int64_t timeout_ms) {
+    if (timeout_ms < 0) {
+        set_err("invalid timeout");
+        return NULL;
+    }
     valkeyContext *c = (timeout_ms > 0)
         ? valkeyConnectUnixWithTimeout(path, ms_to_tv(timeout_ms))
         : valkeyConnectUnix(path);
@@ -382,6 +390,10 @@ void *avant_redis_get_reply(void *ctx) {
 /* ---- Cluster Client ---- */
 
 void *avant_redis_cluster_connect(const char *initial_nodes, int64_t timeout_ms, const char *username, const char *password) {
+    if (timeout_ms < 0) {
+        set_err("invalid timeout");
+        return NULL;
+    }
     valkeyClusterOptions opts;
     memset(&opts, 0, sizeof(opts));
     opts.initial_nodes = initial_nodes;
@@ -613,7 +625,7 @@ static valkeyContext *pool_dial(AvantRedisPool *p) {
 }
 
 int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms, int32_t max_conns) {
-    if (!host || !host[0] || max_conns <= 0) {
+    if (!host || !host[0] || max_conns <= 0 || timeout_ms < 0) {
         set_err("invalid pool configuration");
         return 0;
     }
