@@ -1,5 +1,6 @@
 import redis
 import std.fs
+import std.gc
 import std.net
 import std.process
 import std.sync
@@ -938,6 +939,466 @@ lb.close()
         t.check(e.message().contains("NUL"), "Pool.connect NUL host rejected")
       }
       t.check(redis.slot_for_key("prefix${chr(0)}{foo}") == redis.slot_for_key("foo"), "binary-safe slot_for_key honors hash tag after NUL")
+      nil
+    })
+
+    t.test("validation bounds: oversized host, negative timeouts, port/max_conns, and cluster NUL", () {
+      // Oversized hostname (>= 256 bytes) rejected in connect_pool
+      hb = Buf.new(256)
+      for i in 0..256 {
+        _ = i
+        hb.push_str("a")
+      }
+      long_host = hb.to_s()
+      if _ = redis.connect_pool(long_host, port, 500, 2) {
+        t.check(false, "connect_pool oversized host expected error")
+      } else e {
+        t.check(e.message().contains("too long"), "connect_pool oversized host rejected")
+      }
+
+      // Negative timeout_ms (-1) rejected across all connect entry points
+      if _ = redis.connect("127.0.0.1", port, -1) {
+        t.check(false, "connect negative timeout expected error")
+      } else e {
+        t.check(e.message().contains("invalid timeout"), "connect negative timeout rejected")
+      }
+      if _ = redis.connect_unix("/tmp/avant_redis_neg_timeout.sock", -1) {
+        t.check(false, "connect_unix negative timeout expected error")
+      } else e {
+        t.check(e.message().contains("invalid timeout"), "connect_unix negative timeout rejected")
+      }
+      if _ = redis.connect_cluster("127.0.0.1:${port}", -1) {
+        t.check(false, "connect_cluster negative timeout expected error")
+      } else e {
+        t.check(e.message().contains("invalid timeout"), "connect_cluster negative timeout rejected")
+      }
+      if _ = redis.connect_pool("127.0.0.1", port, -1, 2) {
+        t.check(false, "connect_pool negative timeout expected error")
+      } else e {
+        t.check(e.message().contains("invalid"), "connect_pool negative timeout rejected")
+      }
+
+      // TCP port bounds (0, 65536, -1) rejected in connect and connect_pool
+      for bad_port in [0, 65536, -1] {
+        if _ = redis.connect("127.0.0.1", bad_port, 500) {
+          t.check(false, "connect bad port ${bad_port} expected error")
+        } else e {
+          t.check(e.message().contains("invalid port"), "connect bad port ${bad_port} rejected")
+        }
+        if _ = redis.connect_pool("127.0.0.1", bad_port, 500, 2) {
+          t.check(false, "connect_pool bad port ${bad_port} expected error")
+        } else e {
+          t.check(e.message().contains("invalid port"), "connect_pool bad port ${bad_port} rejected")
+        }
+      }
+
+      // max_conns > INT32_MAX rejected in connect_pool
+      if _ = redis.connect_pool("127.0.0.1", port, 500, 2147483648) {
+        t.check(false, "connect_pool max_conns overflow expected error")
+      } else e {
+        t.check(e.message().contains("invalid"), "connect_pool max_conns overflow rejected")
+      }
+
+      // Embedded NUL rejected in connect_cluster (initial_nodes, username, password)
+      if _ = redis.connect_cluster("127.0.0.1${chr(0)}:${port}", 500) {
+        t.check(false, "connect_cluster NUL nodes expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "connect_cluster NUL nodes rejected")
+      }
+      if _ = redis.connect_cluster("127.0.0.1:${port}", 500, "user${chr(0)}x", "pass") {
+        t.check(false, "connect_cluster NUL username expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "connect_cluster NUL username rejected")
+      }
+      if _ = redis.connect_cluster("127.0.0.1:${port}", 500, "user", "pass${chr(0)}x") {
+        t.check(false, "connect_cluster NUL password expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "connect_cluster NUL password rejected")
+      }
+      nil
+    })
+
+    t.test("pool command I/O timeout on stalling server", () {
+      stall_port_ch = sync.Channel(Int).new(1)
+      stall_done_ch = sync.Channel(Int).new(1)
+      stall_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          stall_port_ch.send(listener.port())
+          if conn = listener.accept() {
+            defer conn.close()
+            buf = Buf.new()
+            pos = [0]
+            _ = read_resp_cmd(conn, buf, pos)
+            _ = stall_done_ch.recv()
+          }
+          listener.close()
+        } else _ {
+          stall_port_ch.send(0)
+        }
+        0
+      }
+      stall_port = stall_port_ch.recv() ?? 0
+      if stall_port > 0 {
+        if pool = redis.connect_pool("127.0.0.1", stall_port, 150, 2) {
+          defer pool.close()
+          if _ = pool.ping() {
+            t.check(false, "pool ping on stalling server must time out")
+          } else e {
+            t.check(e.message().size > 0, "pool ping timed out cleanly")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+        stall_done_ch.send(1)
+      } else {
+        t.check(false, "stall server failed to bind")
+      }
+      _ = stall_srv.join()
+      nil
+    })
+
+    t.test("pool auto-retry restricted to stale idle connections", () {
+      // (a) Fresh dial must NOT auto-retry on EOF
+      p22a_ch = sync.Channel(Int).new(1)
+      incr_count_ch = sync.Channel(Int).new(1)
+      srv_a = spawn {
+        incr_seen = 0
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          p22a_ch.send(listener.port())
+          while true {
+            if conn = listener.accept() {
+              buf = Buf.new()
+              pos = [0]
+              stop_srv = false
+              if args = read_resp_cmd(conn, buf, pos) {
+                if args.size > 0 {
+                  if args[0] == "PROTO_BAD" {
+                    _ = conn.write("!malformed_resp\r\n")
+                  } else if args[0] == "INCR" {
+                    incr_seen += 1
+                  } else if args[0] == "STOP" {
+                    stop_srv = true
+                  }
+                }
+              }
+              conn.close()
+              if stop_srv {
+                break
+              }
+            } else _ {
+              break
+            }
+          }
+          listener.close()
+        } else _ {
+          p22a_ch.send(0)
+        }
+        incr_count_ch.send(incr_seen)
+        0
+      }
+      p22a = p22a_ch.recv() ?? 0
+      if p22a > 0 {
+        if pool = redis.connect_pool("127.0.0.1", p22a, 1000, 2) {
+          // Drop the initial idle connection via protocol error so the next command dials fresh
+          if _ = pool.command(["PROTO_BAD"]) {
+            t.check(false, "protocol error expected")
+          } else _ {
+            t.check(true, "initial idle conn discarded on protocol error")
+          }
+          // Fresh dial sends INCR; server closes immediately -> must NOT retry
+          if _ = pool.incr("fresh_counter") {
+            t.check(false, "fresh dial EOF must return error")
+          } else e {
+            t.check(e.message().size > 0, "fresh dial EOF returned error")
+          }
+          pool.close()
+        } else e {
+          t.check(false, e.message())
+        }
+        if stop_c = net.TcpConn.connect("127.0.0.1", p22a) {
+          _ = stop_c.write("*1\r\n$4\r\nSTOP\r\n")
+          stop_c.close()
+        } else _ { }
+        t.check((incr_count_ch.recv() ?? -1) == 1, "fresh dial did not duplicate INCR")
+      } else {
+        t.check(false, "fresh dial server failed to bind")
+      }
+      _ = srv_a.join()
+
+      // (b) Stale idle connection closed by server transparently redials and succeeds
+      p22b_ch = sync.Channel(Int).new(1)
+      conns_b_ch = sync.Channel(Int).new(1)
+      srv_b = spawn {
+        conns_seen = 0
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          p22b_ch.send(listener.port())
+          for idx in 0..2 {
+            _ = idx
+            if conn = listener.accept() {
+              conns_seen += 1
+              buf = Buf.new()
+              pos = [0]
+              if args = read_resp_cmd(conn, buf, pos) {
+                if args.size > 0 && args[0] == "PING" {
+                  _ = conn.write("+PONG\r\n")
+                }
+              }
+              conn.close()
+            }
+          }
+          listener.close()
+        } else _ {
+          p22b_ch.send(0)
+        }
+        conns_b_ch.send(conns_seen)
+        0
+      }
+      p22b = p22b_ch.recv() ?? 0
+      if p22b > 0 {
+        if pool = redis.connect_pool("127.0.0.1", p22b, 1000, 1) {
+          defer pool.close()
+          t.check((pool.ping() ?? "") == "PONG", "stale idle test first ping")
+          t.check((pool.ping() ?? "") == "PONG", "stale idle conn transparently redialed")
+        } else e {
+          t.check(false, e.message())
+        }
+        t.check((conns_b_ch.recv() ?? 0) == 2, "stale idle redial opened second connection")
+      } else {
+        t.check(false, "stale idle server failed to bind")
+      }
+      _ = srv_b.join()
+      nil
+    })
+
+    t.test("huge timeout clamping and nullable/empty bulk string array decoding", () {
+      p23_ch = sync.Channel(Int).new(1)
+      srv23 = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          p23_ch.send(listener.port())
+          if conn = listener.accept() {
+            defer conn.close()
+            buf = Buf.new()
+            pos = [0]
+            while true {
+              if args = read_resp_cmd(conn, buf, pos) {
+                if args.size == 0 {
+                  break
+                }
+                if args[0] == "PING" {
+                  _ = conn.write("+PONG\r\n")
+                } else if args[0] == "NULL_EMPTY_ARRAY" {
+                  _ = conn.write("*2\r\n$-1\r\n$0\r\n\r\n")
+                } else {
+                  _ = conn.write("-ERR unknown\r\n")
+                }
+              } else {
+                break
+              }
+            }
+          }
+          listener.close()
+        } else _ {
+          p23_ch.send(0)
+        }
+        0
+      }
+      p23 = p23_ch.recv() ?? 0
+      if p23 > 0 {
+        if c = redis.connect("127.0.0.1", p23, 2000) {
+          defer c.close()
+          // Huge timeout_ms clamped cleanly in ms_to_tv()
+          t.check(is_ok(c.set_timeout(9000000000000000000)), "set_timeout huge value clamped ok")
+          t.check((c.ping() ?? "") == "PONG", "ping ok after huge set_timeout")
+          t.check(is_ok(c.set_timeout(2000)), "restore normal timeout ok")
+
+          // Nullable / empty bulk string array reply decoding
+          if r = c.command(["NULL_EMPTY_ARRAY"]) {
+            if arr = r.as_array() {
+              t.check(arr.size == 2, "nullable/empty bulk array size")
+              t.check(arr[0].is_nil(), "nullable bulk element decoded as nil")
+              t.check((arr[1].as_string() ?? "NOT_EMPTY") == "", "empty bulk element decoded as empty string")
+            } else {
+              t.check(false, "expected array reply")
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+      } else {
+        t.check(false, "timeout/array server failed to bind")
+      }
+      _ = srv23.join()
+      nil
+    })
+
+    t.test("refcounted handles, last_err, pipeline defer, and GC finalization", () {
+      // Standalone Client: stalled timeout, dropped error paths via last_err(), pipeline auto-close, and GC finalize
+      c_port_ch = sync.Channel(Int).new(1)
+      c_done_ch = sync.Channel(Int).new(1)
+      c_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          c_port_ch.send(listener.port())
+          // Conn 0: stall PING until timeout; Conn 1: drop on pipeline; Conn 2: unclosed Client finalized by GC
+          for idx in 0..3 {
+            if conn = listener.accept() {
+              buf = Buf.new()
+              pos = [0]
+              if idx == 0 {
+                _ = read_resp_cmd(conn, buf, pos)
+                _ = c_done_ch.recv()
+              } else if idx == 1 {
+                _ = read_resp_cmd(conn, buf, pos)
+              } else {
+                if args = read_resp_cmd(conn, buf, pos) {
+                  if args.size > 0 && args[0] == "PING" {
+                    _ = conn.write("+PONG\r\n")
+                  }
+                }
+              }
+              conn.close()
+            }
+          }
+          listener.close()
+        } else _ {
+          c_port_ch.send(0)
+        }
+        0
+      }
+      c_port = c_port_ch.recv() ?? 0
+      if c_port > 0 {
+        // 1. Stalled command times out cleanly via last_err() + refcounted release
+        if c = redis.connect("127.0.0.1", c_port, 120) {
+          t.check(is_ok(c.set_timeout(120)), "Client set_timeout for stall test")
+          if _ = c.ping() {
+            t.check(false, "Client ping on stalling server expected timeout")
+          } else e {
+            t.check(e.message().size > 0, "Client stalled ping returned clean last_err")
+          }
+          c.close()
+          t.check(c.is_closed(), "Client closed cleanly after stalled timeout")
+        } else e {
+          t.check(false, e.message())
+        }
+        c_done_ch.send(1)
+
+        // 2. Dropped pipeline reads last_err() before self.close() and marks client closed
+        if c2 = redis.connect("127.0.0.1", c_port, 500) {
+          if _ = c2.pipeline([["PING"]]) {
+            t.check(false, "Client pipeline on dropped conn expected error")
+          } else e {
+            t.check(e.message().size > 0, "Client dropped pipeline returned clean last_err")
+          }
+          t.check(c2.is_closed(), "Client auto-closed after pipeline drop")
+          c2.close()
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // 3. Unclosed Client finalized cleanly by GC (exercises avant_redis_free via finalizer)
+        if c3 = redis.connect("127.0.0.1", c_port, 500) {
+          t.check((c3.ping() ?? "") == "PONG", "Client ping before GC finalize")
+        } else e {
+          t.check(false, e.message())
+        }
+        gc.collect()
+        t.check(true, "unclosed Client GC finalized cleanly")
+      } else {
+        t.check(false, "Client hardening server failed to bind")
+      }
+      _ = c_srv.join()
+
+      // ClusterClient: dropped command (last_err), dropped pipeline + defer reset, and close/GC finalize
+      cl_port_ch = sync.Channel(Int).new(1)
+      cl_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          lport = listener.port()
+          cl_port_ch.send(lport)
+          slots_reply = "*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:${lport}\r\n"
+          while true {
+            if conn = listener.accept() {
+              buf = Buf.new()
+              pos = [0]
+              stop_srv = false
+              while true {
+                if args = read_resp_cmd(conn, buf, pos) {
+                  if args.size == 0 {
+                    break
+                  }
+                  if args[0] == "STOP" {
+                    stop_srv = true
+                    break
+                  } else if args[0] == "CLUSTER" {
+                    _ = conn.write(slots_reply)
+                  } else if args[0] == "GET" && args.size > 1 && args[1] == "drop_key" {
+                    break
+                  } else {
+                    _ = conn.write("+OK\r\n")
+                  }
+                } else {
+                  break
+                }
+              }
+              conn.close()
+              if stop_srv {
+                break
+              }
+            } else _ {
+              break
+            }
+          }
+          listener.close()
+        } else _ {
+          cl_port_ch.send(0)
+        }
+        0
+      }
+      cl_port = cl_port_ch.recv() ?? 0
+      if cl_port > 0 {
+        // 1. ClusterClient dropped command error via last_err()
+        if cc1 = redis.connect_cluster("127.0.0.1:${cl_port}", 200) {
+          if _ = cc1.command(["GET", "drop_key"]) {
+            t.check(false, "ClusterClient dropped command expected error")
+          } else e {
+            t.check(e.message().size > 0, "ClusterClient dropped command returned clean last_err")
+          }
+          cc1.close()
+          t.check(cc1.is_closed(), "ClusterClient closed cleanly after command error")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // 2. ClusterClient dropped pipeline + defer reset + close cleanly
+        if cc2 = redis.connect_cluster("127.0.0.1:${cl_port}", 500) {
+          if _ = cc2.pipeline([["GET", "drop_key"]]) {
+            t.check(false, "ClusterClient pipeline on dropped conn expected error")
+          } else e {
+            t.check(e.message().size > 0, "ClusterClient pipeline error + defer reset ok")
+          }
+          cc2.close()
+          t.check(cc2.is_closed(), "ClusterClient closed cleanly after pipeline error")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // 3. Unclosed ClusterClient finalized cleanly by GC
+        if cc3 = redis.connect_cluster("127.0.0.1:${cl_port}", 500) {
+          t.check(!cc3.is_closed(), "ClusterClient open before GC finalize")
+        } else e {
+          t.check(false, e.message())
+        }
+        gc.collect()
+        t.check(true, "unclosed ClusterClient GC finalized cleanly")
+
+        if stop_cl = net.TcpConn.connect("127.0.0.1", cl_port) {
+          _ = stop_cl.write("*1\r\n$4\r\nSTOP\r\n")
+          stop_cl.close()
+        } else _ { }
+      } else {
+        t.check(false, "ClusterClient hardening server failed to bind")
+      }
+      _ = cl_srv.join()
       nil
     })
 
