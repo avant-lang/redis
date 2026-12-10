@@ -1382,6 +1382,36 @@ lb.close()
           t.check(false, e.message())
         }
 
+        // 2b. ClusterClient mid-pipeline error + defer avant_redis_cluster_reset concurrently with GC-allocating tasks
+        gc_worker = spawn {
+          for r in 0..8 {
+            churn = Array(String).new(0)
+            for i in 0..150 {
+              churn.push("cluster-reset-gc-${r}-${i}")
+            }
+            gc.collect()
+          }
+          1
+        }
+        pipe_reset_ok = 0
+        for round in 0..4 {
+          _ = round
+          if cc_gc = redis.connect_cluster("127.0.0.1:${cl_port}", 500) {
+            if _ = cc_gc.pipeline([["GET", "ok_before_drop"], ["GET", "drop_key"], ["GET", "after_drop"]]) {
+              t.check(false, "ClusterClient mid-pipeline drop expected error")
+            } else e {
+              if e.message().size > 0 {
+                pipe_reset_ok = pipe_reset_ok + 1
+              }
+            }
+            cc_gc.close()
+          } else e {
+            t.check(false, e.message())
+          }
+        }
+        t.check((gc_worker.join() ?? 0) == 1, "concurrent GC task completed during ClusterClient pipeline reset")
+        t.check(pipe_reset_ok == 4, "ClusterClient mid-pipeline error + defer reset succeeded under concurrent GC")
+
         // 3. Unclosed ClusterClient finalized cleanly by GC
         if cc3 = redis.connect_cluster("127.0.0.1:${cl_port}", 500) {
           t.check(!cc3.is_closed(), "ClusterClient open before GC finalize")

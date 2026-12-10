@@ -27,7 +27,7 @@ lib ValkeyC {
   fun blocking avant_redis_cluster_command_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
   fun blocking avant_redis_cluster_append_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Int32
   fun blocking avant_redis_cluster_get_reply(ctx: Ptr(Void)): Ptr(Void)?
-  fun avant_redis_cluster_reset(ctx: Ptr(Void))
+  fun blocking avant_redis_cluster_reset(ctx: Ptr(Void))
   fun blocking avant_redis_cluster_update_slotmap(ctx: Ptr(Void)): Int32
   fun avant_redis_cluster_slot_by_key(key: String): Int32
 
