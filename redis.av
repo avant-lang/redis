@@ -419,6 +419,9 @@ pub class Client: Commands {
   }
 
   pub fn self.connect(host: String, port: Int = 6379, timeout_ms: Int = 5000): Client | RedisError {
+    if has_nul(host) {
+      return RedisError { msg: "invalid host: embedded NUL byte" }
+    }
     if port < 1 || port > 65535 {
       return RedisError { msg: "invalid port" }
     }
@@ -429,6 +432,9 @@ pub class Client: Commands {
   }
 
   pub fn self.connect_unix(path: String, timeout_ms: Int = 5000): Client | RedisError {
+    if has_nul(path) {
+      return RedisError { msg: "invalid unix socket path: embedded NUL byte" }
+    }
     if c = ValkeyC.avant_redis_connect_unix(path, timeout_ms) {
       return Client.new(c)
     }
@@ -604,6 +610,9 @@ pub class ClusterClient: Commands {
   }
 
   pub fn self.connect(initial_nodes: String, timeout_ms: Int = 5000, username: String = "", password: String = ""): ClusterClient | RedisError {
+    if has_nul(initial_nodes) || has_nul(username) || has_nul(password) {
+      return RedisError { msg: "invalid cluster connection parameter: embedded NUL byte" }
+    }
     if c = ValkeyC.avant_redis_cluster_connect(initial_nodes, timeout_ms, username, password) {
       return ClusterClient.new(c)
     }
@@ -699,8 +708,45 @@ pub class ClusterClient: Commands {
   }
 }
 
+fn has_nul(s: String): Bool {
+  for i in 0..s.size {
+    if s[i] == 0 {
+      return true
+    }
+  }
+  false
+}
+
 pub fn slot_for_key(key: String): Int {
-  ValkeyC.avant_redis_cluster_slot_by_key(key).to_i()
+  s = 0
+  while s < key.size && key[s] != 123 {
+    s += 1
+  }
+  start = 0
+  end_i = key.size
+  if s < key.size {
+    e = s + 1
+    while e < key.size && key[e] != 125 {
+      e += 1
+    }
+    if e < key.size && e != s + 1 {
+      start = s + 1
+      end_i = e
+    }
+  }
+  crc = 0
+  for i in start..end_i {
+    crc = crc ^ (key[i] << 8)
+    for bit in 0..8 {
+      _ = bit
+      if (crc & 0x8000) != 0 {
+        crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+      } else {
+        crc = (crc << 1) & 0xFFFF
+      }
+    }
+  }
+  crc & 16383
 }
 
 pub fn connect(host: String, port: Int = 6379, timeout_ms: Int = 5000): Client | RedisError {
@@ -722,6 +768,9 @@ pub const class Pool: Commands {
   }
 
   pub fn self.connect(host: String, port: Int = 6379, timeout_ms: Int = 5000, max_conns: Int = 8): Pool | RedisError {
+    if has_nul(host) {
+      return RedisError { msg: "invalid host: embedded NUL byte" }
+    }
     if port < 1 || port > 65535 {
       return RedisError { msg: "invalid port" }
     }
