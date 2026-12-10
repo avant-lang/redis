@@ -193,7 +193,7 @@ int32_t avant_redis_set_timeout(void *ctx, int64_t timeout_ms) {
     valkeyContext *c = conn_acquire(h);
     if (!c) return -1;
     int rc = valkeySetTimeout(c, ms_to_tv(timeout_ms));
-    if (rc != VALKEY_OK) set_err(c->errstr);
+    if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "set_timeout failed");
     conn_release(h);
     return (int32_t)rc;
 }
@@ -274,7 +274,7 @@ void *avant_redis_command1(void *ctx, const char *a0, int64_t l0) {
     const char *argv[1] = { a0 };
     size_t lens[1] = { (size_t)l0 };
     void *reply = valkeyCommandArgv(c, 1, argv, lens);
-    if (!reply && c->err) set_err(c->errstr);
+    if (!reply) set_err(c->err ? c->errstr : "command failed");
     conn_release(h);
     return reply;
 }
@@ -286,7 +286,7 @@ void *avant_redis_command2(void *ctx, const char *a0, int64_t l0, const char *a1
     const char *argv[2] = { a0, a1 };
     size_t lens[2] = { (size_t)l0, (size_t)l1 };
     void *reply = valkeyCommandArgv(c, 2, argv, lens);
-    if (!reply && c->err) set_err(c->errstr);
+    if (!reply) set_err(c->err ? c->errstr : "command failed");
     conn_release(h);
     return reply;
 }
@@ -298,7 +298,7 @@ void *avant_redis_command3(void *ctx, const char *a0, int64_t l0, const char *a1
     const char *argv[3] = { a0, a1, a2 };
     size_t lens[3] = { (size_t)l0, (size_t)l1, (size_t)l2 };
     void *reply = valkeyCommandArgv(c, 3, argv, lens);
-    if (!reply && c->err) set_err(c->errstr);
+    if (!reply) set_err(c->err ? c->errstr : "command failed");
     conn_release(h);
     return reply;
 }
@@ -310,7 +310,7 @@ int32_t avant_redis_append2(void *ctx, const char *a0, int64_t l0, const char *a
     const char *argv[2] = { a0, a1 };
     size_t lens[2] = { (size_t)l0, (size_t)l1 };
     int rc = valkeyAppendCommandArgv(c, 2, argv, lens);
-    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "append command failed");
     conn_release(h);
     return (int32_t)rc;
 }
@@ -322,7 +322,7 @@ int32_t avant_redis_append3(void *ctx, const char *a0, int64_t l0, const char *a
     const char *argv[3] = { a0, a1, a2 };
     size_t lens[3] = { (size_t)l0, (size_t)l1, (size_t)l2 };
     int rc = valkeyAppendCommandArgv(c, 3, argv, lens);
-    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "append command failed");
     conn_release(h);
     return (int32_t)rc;
 }
@@ -343,7 +343,7 @@ void *avant_redis_command_packed(void *ctx, const uint8_t *pack, int64_t pack_le
     }
     void *reply = valkeyCommandArgv(c, argc, argv, lens);
     if (argv != s_argv) { free(argv); free(lens); }
-    if (!reply && c->err) set_err(c->errstr);
+    if (!reply) set_err(c->err ? c->errstr : "command failed");
     conn_release(h);
     return reply;
 }
@@ -364,7 +364,7 @@ int32_t avant_redis_append_packed(void *ctx, const uint8_t *pack, int64_t pack_l
     }
     int rc = valkeyAppendCommandArgv(c, argc, argv, lens);
     if (argv != s_argv) { free(argv); free(lens); }
-    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "append command failed");
     conn_release(h);
     return (int32_t)rc;
 }
@@ -375,7 +375,7 @@ void *avant_redis_get_reply_buffered(void *ctx) {
     if (!c) return NULL;
     void *reply = NULL;
     int rc = valkeyGetReplyFromReader(c, &reply);
-    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "get reply failed");
     conn_release(h);
     return rc == VALKEY_OK ? reply : NULL;
 }
@@ -386,7 +386,7 @@ void *avant_redis_get_reply(void *ctx) {
     if (!c) return NULL;
     void *reply = NULL;
     int rc = valkeyGetReply(c, &reply);
-    if (rc != VALKEY_OK && c->err) set_err(c->errstr);
+    if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "get reply failed");
     conn_release(h);
     return rc == VALKEY_OK ? reply : NULL;
 }
@@ -481,7 +481,7 @@ void *avant_redis_cluster_command_packed(void *ctx, const uint8_t *pack, int64_t
     }
     void *reply = valkeyClusterCommandArgv(cc, argc, argv, lens);
     if (argv != s_argv) { free(argv); free(lens); }
-    if (!reply && cc->err) set_err(cc->errstr);
+    if (!reply) set_err(cc->err ? cc->errstr : "cluster command failed");
     cluster_release(h);
     return reply;
 }
@@ -502,7 +502,7 @@ int32_t avant_redis_cluster_append_packed(void *ctx, const uint8_t *pack, int64_
     }
     int rc = valkeyClusterAppendCommandArgv(cc, argc, argv, lens);
     if (argv != s_argv) { free(argv); free(lens); }
-    if (rc != VALKEY_OK && cc->err) set_err(cc->errstr);
+    if (rc != VALKEY_OK) set_err(cc->err ? cc->errstr : "cluster append command failed");
     cluster_release(h);
     return (int32_t)rc;
 }
@@ -513,7 +513,7 @@ void *avant_redis_cluster_get_reply(void *ctx) {
     if (!cc) return NULL;
     void *reply = NULL;
     int rc = valkeyClusterGetReply(cc, &reply);
-    if (rc != VALKEY_OK && cc->err) set_err(cc->errstr);
+    if (rc != VALKEY_OK) set_err(cc->err ? cc->errstr : "cluster get reply failed");
     cluster_release(h);
     return rc == VALKEY_OK ? reply : NULL;
 }
@@ -535,7 +535,7 @@ int32_t avant_redis_cluster_update_slotmap(void *ctx) {
     valkeyClusterContext *cc = cluster_acquire(h);
     if (!cc) return -1;
     int rc = valkeyClusterUpdateSlotmap(cc);
-    if (rc != VALKEY_OK) set_err(cc->errstr);
+    if (rc != VALKEY_OK) set_err(cc->err ? cc->errstr : "cluster update_slotmap failed");
     cluster_release(h);
     return (int32_t)rc;
 }

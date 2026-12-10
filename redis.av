@@ -450,7 +450,7 @@ pub class Client: Commands {
   pub fn set_timeout(timeout_ms: Int): Void | RedisError {
     c = self.ctx ?? return RedisError { msg: "connection closed" }
     if ValkeyC.avant_redis_set_timeout(c, timeout_ms).to_i() != 0 {
-      return RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+      return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
     }
   }
 
@@ -482,7 +482,7 @@ pub class Client: Commands {
       defer ValkeyC.avant_redis_reply_free(r)
       return decode_reply(r)
     }
-    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 
   pub fn get(key: String): String? | RedisError {
@@ -492,7 +492,7 @@ pub class Client: Commands {
       dec = decode_reply(r)?
       return dec.as_string()
     }
-    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 
   pub fn set(key: String, value: String): Void | RedisError {
@@ -502,7 +502,7 @@ pub class Client: Commands {
       _ = decode_reply(r)?
       return
     }
-    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 
   pub fn del(key: String): Int | RedisError {
@@ -512,7 +512,7 @@ pub class Client: Commands {
       dec = decode_reply(r)?
       return dec.as_int() ?? 0
     }
-    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 
   pub fn incr(key: String): Int | RedisError {
@@ -522,7 +522,7 @@ pub class Client: Commands {
       dec = decode_reply(r)?
       return dec.as_int() ?? 0
     }
-    RedisError { msg: String.from_c(ValkeyC.avant_redis_errstr(c)) }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 
   pub fn pipeline(cmds: Array(Array(String))): Array(Reply) | RedisError {
@@ -575,7 +575,7 @@ pub class Client: Commands {
           }
         }
       } else {
-        msg = String.from_c(ValkeyC.avant_redis_errstr(c))
+        msg = String.from_c(ValkeyC.avant_redis_last_err())
         self.close()
         return RedisError { msg: msg }
       }
@@ -628,7 +628,7 @@ pub class ClusterClient: Commands {
   pub fn set_timeout(timeout_ms: Int): Void | RedisError {
     if c = self.ctx {
       if ValkeyC.avant_redis_cluster_set_timeout(c, timeout_ms).to_i() != 0 {
-        return RedisError { msg: String.from_c(ValkeyC.avant_redis_cluster_errstr(c)) }
+        return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
       }
       return
     }
@@ -638,7 +638,7 @@ pub class ClusterClient: Commands {
   pub fn update_slotmap: Void | RedisError {
     if c = self.ctx {
       if ValkeyC.avant_redis_cluster_update_slotmap(c).to_i() != 0 {
-        return RedisError { msg: String.from_c(ValkeyC.avant_redis_cluster_errstr(c)) }
+        return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
       }
       return
     }
@@ -658,14 +658,18 @@ pub class ClusterClient: Commands {
         defer ValkeyC.avant_redis_reply_free(r)
         return decode_reply(r)
       }
-      return RedisError { msg: String.from_c(ValkeyC.avant_redis_cluster_errstr(c)) }
+      return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
     }
     RedisError { msg: "cluster connection closed" }
   }
 
   pub fn pipeline(cmds: Array(Array(String))): Array(Reply) | RedisError {
     if c = self.ctx {
-      defer ValkeyC.avant_redis_cluster_reset(c)
+      defer {
+        if cur = self.ctx {
+          ValkeyC.avant_redis_cluster_reset(cur)
+        }
+      }
       for cmd in cmds {
         if cmd.size == 0 {
           return RedisError { msg: "empty command in pipeline" }
@@ -675,7 +679,7 @@ pub class ClusterClient: Commands {
           ValkeyC.avant_redis_cluster_append_packed(c, ptr, plen)
         })
         if rc.to_i() != 0 {
-          return RedisError { msg: String.from_c(ValkeyC.avant_redis_cluster_errstr(c)) }
+          return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
         }
       }
       out: Array(Reply) = []
@@ -686,7 +690,7 @@ pub class ClusterClient: Commands {
           dec = decode_reply(r)?
           out.push(dec)
         } else {
-          return RedisError { msg: String.from_c(ValkeyC.avant_redis_cluster_errstr(c)) }
+          return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
         }
       }
       return out
