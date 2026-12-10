@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <valkey/valkey.h>
 #include <valkey/cluster.h>
 #include <errno.h>
@@ -6,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 
 static _Thread_local char g_last_err[256];
 
@@ -153,6 +157,13 @@ void *avant_redis_connect(const char *host, int32_t port, int64_t timeout_ms) {
         valkeyFree(c);
         return NULL;
     }
+    if (timeout_ms > 0) {
+        if (valkeySetTimeout(c, ms_to_tv(timeout_ms)) != VALKEY_OK) {
+            set_err(c->err ? c->errstr : "set_timeout failed");
+            valkeyFree(c);
+            return NULL;
+        }
+    }
     valkeySetPushCallback(c, NULL);
     g_last_err[0] = '\0';
     return conn_wrap(c);
@@ -174,6 +185,13 @@ void *avant_redis_connect_unix(const char *path, int64_t timeout_ms) {
         set_err(c->errstr);
         valkeyFree(c);
         return NULL;
+    }
+    if (timeout_ms > 0) {
+        if (valkeySetTimeout(c, ms_to_tv(timeout_ms)) != VALKEY_OK) {
+            set_err(c->err ? c->errstr : "set_timeout failed");
+            valkeyFree(c);
+            return NULL;
+        }
     }
     valkeySetPushCallback(c, NULL);
     g_last_err[0] = '\0';
@@ -622,7 +640,11 @@ static valkeyContext *pool_dial(AvantRedisPool *p) {
         return NULL;
     }
     if (p->timeout_ms > 0) {
-        valkeySetTimeout(c, ms_to_tv(p->timeout_ms));
+        if (valkeySetTimeout(c, ms_to_tv(p->timeout_ms)) != VALKEY_OK) {
+            set_err(c->err ? c->errstr : "set_timeout failed");
+            valkeyFree(c);
+            return NULL;
+        }
     }
     valkeySetPushCallback(c, NULL);
     return c;
@@ -639,7 +661,11 @@ int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms,
         return 0;
     }
     pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv, NULL);
+    pthread_condattr_t cv_attr;
+    pthread_condattr_init(&cv_attr);
+    pthread_condattr_setclock(&cv_attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&p->cv, &cv_attr);
+    pthread_condattr_destroy(&cv_attr);
     size_t hlen = strlen(host);
     if (hlen >= sizeof(p->host)) {
         pthread_cond_destroy(&p->cv);
@@ -755,6 +781,20 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
     pthread_mutex_lock(&p->mu);
     pthread_mutex_unlock(&g_pools_mu);
 
+    struct timespec deadline;
+    int has_deadline = (p->timeout_ms > 0);
+    if (has_deadline) {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        int64_t ms = p->timeout_ms;
+        if (ms > 3153600000000LL) ms = 3153600000000LL;
+        deadline.tv_sec += (time_t)(ms / 1000);
+        deadline.tv_nsec += (long)((ms % 1000) * 1000000L);
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
+
     valkeyContext *c = NULL;
     while (!p->closed) {
         if (p->idle_count > 0) {
@@ -767,8 +807,22 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
             break;
         }
         p->waiters++;
-        pthread_cond_wait(&p->cv, &p->mu);
+        int wait_rc = 0;
+        if (has_deadline) {
+            wait_rc = pthread_cond_timedwait(&p->cv, &p->mu, &deadline);
+        } else {
+            pthread_cond_wait(&p->cv, &p->mu);
+        }
         p->waiters--;
+        if (wait_rc == ETIMEDOUT) {
+            if (p->closed && p->active_count == 0 && p->waiters == 0) {
+                pthread_cond_broadcast(&p->cv);
+            }
+            pthread_mutex_unlock(&p->mu);
+            if (argv != s_argv) { free(argv); free(lens); }
+            set_err("pool acquire timeout");
+            return NULL;
+        }
     }
     if (p->closed) {
         if (p->active_count == 0 && p->waiters == 0) {

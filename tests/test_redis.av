@@ -1402,6 +1402,119 @@ lb.close()
       nil
     })
 
+    t.test("connect timeout_ms propagation and pool acquire timeout", () {
+      // (a) redis.connect(..., timeout_ms: 200) sets socket I/O timeout without manual set_timeout
+      tcp_port_ch = sync.Channel(Int).new(1)
+      tcp_done_ch = sync.Channel(Int).new(1)
+      tcp_stall_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          tcp_port_ch.send(listener.port())
+          if conn = listener.accept() {
+            buf = Buf.new()
+            pos = [0]
+            _ = read_resp_cmd(conn, buf, pos)
+            _ = tcp_done_ch.recv()
+            conn.close()
+          }
+          listener.close()
+        } else _ {
+          tcp_port_ch.send(0)
+        }
+        0
+      }
+      tcp_port = tcp_port_ch.recv() ?? 0
+      if tcp_port > 0 {
+        if c = redis.connect("127.0.0.1", tcp_port, 200) {
+          defer c.close()
+          if _ = c.ping() {
+            t.check(false, "connect timeout_ms expected ping timeout without set_timeout")
+          } else e {
+            t.check(e.message().size > 0, "connect timeout_ms timed out on stalled peer without set_timeout")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+        tcp_done_ch.send(1)
+      } else {
+        t.check(false, "tcp stall server failed to bind")
+      }
+      _ = tcp_stall_srv.join()
+
+      // (b) redis.connect_unix(..., timeout_ms: 200) sets socket I/O timeout without manual set_timeout
+      stall_sock = "/tmp/avant_redis_stall_${process.pid()}.sock"
+      _ = process.run("rm", ["-f", stall_sock])
+      ux_stall = spawn {
+        _ = process.run("python3", ["-c", "import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); c,_=s.accept(); c.recv(64); time.sleep(0.8); c.close(); s.close()", stall_sock])
+        0
+      }
+      ux_timed_out = false
+      for attempt in 0..40 {
+        _ = attempt
+        if uc = redis.connect_unix(stall_sock, 200) {
+          defer uc.close()
+          if _ = uc.ping() {
+            ux_timed_out = false
+          } else e {
+            ux_timed_out = e.message().size > 0
+          }
+          break
+        } else _ {
+          _ = process.run("sleep", ["0.02"])
+        }
+      }
+      _ = ux_stall.join()
+      _ = process.run("rm", ["-f", stall_sock])
+      t.check(ux_timed_out, "connect_unix timeout_ms timed out on stalled peer without set_timeout")
+
+      // (c) Pool.connect(..., timeout_ms: 150, max_conns: 1) times out cleanly when single conn is occupied
+      pool_port_ch = sync.Channel(Int).new(1)
+      pool_busy_ch = sync.Channel(Int).new(1)
+      pool_trickle_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          pool_port_ch.send(listener.port())
+          if conn = listener.accept() {
+            buf = Buf.new()
+            pos = [0]
+            if _ = read_resp_cmd(conn, buf, pos) {
+              pool_busy_ch.send(1)
+              // Trickle "+PONG\r\n" 1 byte every 50ms (~350ms total) so holder stays within its 150ms read timeout
+              for ch_s in ["+", "P", "O", "N", "G", "\r", "\n"] {
+                _ = process.run("sleep", ["0.05"])
+                _ = conn.write(ch_s)
+              }
+            }
+            conn.close()
+          }
+          listener.close()
+        } else _ {
+          pool_port_ch.send(0)
+        }
+        0
+      }
+      pool_port = pool_port_ch.recv() ?? 0
+      if pool_port > 0 {
+        if pool = redis.Pool.connect("127.0.0.1", pool_port, 150, 1) {
+          defer pool.close()
+          holder = spawn {
+            pool.ping() ?? ""
+          }
+          _ = pool_busy_ch.recv()
+          if _ = pool.ping() {
+            t.check(false, "pool acquire timeout expected while single conn occupied")
+          } else e {
+            t.check(e.message() == "pool acquire timeout", "pool acquire timeout returned cleanly")
+          }
+          t.check((holder.join() ?? "") == "PONG", "pool holder completed cleanly after waiter timed out")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else {
+        t.check(false, "pool trickle server failed to bind")
+      }
+      _ = pool_trickle_srv.join()
+      nil
+    })
+
   } else {
     t.check(false, "server failed to bind")
   }
