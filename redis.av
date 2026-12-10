@@ -419,6 +419,9 @@ pub class Client: Commands {
   }
 
   pub fn self.connect(host: String, port: Int = 6379, timeout_ms: Int = 5000): Client | RedisError {
+    if port < 1 || port > 65535 {
+      return RedisError { msg: "invalid port" }
+    }
     if c = ValkeyC.avant_redis_connect(host, port.to_i32(), timeout_ms) {
       return Client.new(c)
     }
@@ -715,6 +718,12 @@ pub const class Pool: Commands {
   }
 
   pub fn self.connect(host: String, port: Int = 6379, timeout_ms: Int = 5000, max_conns: Int = 8): Pool | RedisError {
+    if port < 1 || port > 65535 {
+      return RedisError { msg: "invalid port" }
+    }
+    if max_conns < 1 || max_conns > 2147483647 {
+      return RedisError { msg: "invalid pool configuration" }
+    }
     pid = ValkeyC.avant_redis_pool_new(host, port.to_i32(), timeout_ms, max_conns.to_i32())
     if pid > 0 {
       return Pool.new(pid)

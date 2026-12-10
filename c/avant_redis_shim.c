@@ -137,6 +137,10 @@ void *avant_redis_connect(const char *host, int32_t port, int64_t timeout_ms) {
         set_err("invalid timeout");
         return NULL;
     }
+    if (port < 1 || port > 65535) {
+        set_err("invalid port");
+        return NULL;
+    }
     valkeyContext *c = (timeout_ms > 0)
         ? valkeyConnectWithTimeout(host, (int)port, ms_to_tv(timeout_ms))
         : valkeyConnect(host, (int)port);
@@ -625,7 +629,7 @@ static valkeyContext *pool_dial(AvantRedisPool *p) {
 }
 
 int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms, int32_t max_conns) {
-    if (!host || !host[0] || max_conns <= 0 || timeout_ms < 0) {
+    if (!host || !host[0] || port < 1 || port > 65535 || max_conns <= 0 || timeout_ms < 0) {
         set_err("invalid pool configuration");
         return 0;
     }
