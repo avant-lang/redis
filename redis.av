@@ -674,15 +674,17 @@ pub class ClusterClient: Commands {
 
   pub fn pipeline(cmds: Array(Array(String))): Array(Reply) | RedisError {
     if c = self.ctx {
+      for cmd in cmds {
+        if cmd.size == 0 {
+          return RedisError { msg: "empty command in pipeline" }
+        }
+      }
       defer {
         if cur = self.ctx {
           ValkeyC.avant_redis_cluster_reset(cur)
         }
       }
       for cmd in cmds {
-        if cmd.size == 0 {
-          return RedisError { msg: "empty command in pipeline" }
-        }
         packed = pack_args(cmd)
         rc = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Int32 {
           ValkeyC.avant_redis_cluster_append_packed(c, ptr, plen)

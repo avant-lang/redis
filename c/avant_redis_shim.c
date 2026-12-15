@@ -285,13 +285,31 @@ static int unpack_argv_buf(const uint8_t *pack, int64_t pack_len, int *out_argc,
     return 0;
 }
 
+static void *drain_attr_reply(valkeyContext *c, void *reply) {
+    int guard = 0;
+    while (reply && ((valkeyReply *)reply)->type == VALKEY_REPLY_ATTR && guard++ < 64) {
+        freeReplyObject(reply);
+        reply = NULL;
+        if (valkeyGetReply(c, &reply) != VALKEY_OK) {
+            return NULL;
+        }
+    }
+    if (reply && ((valkeyReply *)reply)->type == VALKEY_REPLY_ATTR) {
+        freeReplyObject(reply);
+        c->err = VALKEY_ERR_PROTOCOL;
+        snprintf(c->errstr, sizeof(c->errstr), "too many RESP3 attribute frames");
+        return NULL;
+    }
+    return reply;
+}
+
 void *avant_redis_command1(void *ctx, const char *a0, int64_t l0) {
     AvantRedisConn *h = (AvantRedisConn *)ctx;
     valkeyContext *c = conn_acquire(h);
     if (!c) return NULL;
     const char *argv[1] = { a0 };
     size_t lens[1] = { (size_t)l0 };
-    void *reply = valkeyCommandArgv(c, 1, argv, lens);
+    void *reply = drain_attr_reply(c, valkeyCommandArgv(c, 1, argv, lens));
     if (!reply) set_err(c->err ? c->errstr : "command failed");
     conn_release(h);
     return reply;
@@ -303,7 +321,7 @@ void *avant_redis_command2(void *ctx, const char *a0, int64_t l0, const char *a1
     if (!c) return NULL;
     const char *argv[2] = { a0, a1 };
     size_t lens[2] = { (size_t)l0, (size_t)l1 };
-    void *reply = valkeyCommandArgv(c, 2, argv, lens);
+    void *reply = drain_attr_reply(c, valkeyCommandArgv(c, 2, argv, lens));
     if (!reply) set_err(c->err ? c->errstr : "command failed");
     conn_release(h);
     return reply;
@@ -315,7 +333,7 @@ void *avant_redis_command3(void *ctx, const char *a0, int64_t l0, const char *a1
     if (!c) return NULL;
     const char *argv[3] = { a0, a1, a2 };
     size_t lens[3] = { (size_t)l0, (size_t)l1, (size_t)l2 };
-    void *reply = valkeyCommandArgv(c, 3, argv, lens);
+    void *reply = drain_attr_reply(c, valkeyCommandArgv(c, 3, argv, lens));
     if (!reply) set_err(c->err ? c->errstr : "command failed");
     conn_release(h);
     return reply;
@@ -359,7 +377,7 @@ void *avant_redis_command_packed(void *ctx, const uint8_t *pack, int64_t pack_le
         set_err("invalid command arguments");
         return NULL;
     }
-    void *reply = valkeyCommandArgv(c, argc, argv, lens);
+    void *reply = drain_attr_reply(c, valkeyCommandArgv(c, argc, argv, lens));
     if (argv != s_argv) { free(argv); free(lens); }
     if (!reply) set_err(c->err ? c->errstr : "command failed");
     conn_release(h);
@@ -393,6 +411,10 @@ void *avant_redis_get_reply_buffered(void *ctx) {
     if (!c) return NULL;
     void *reply = NULL;
     int rc = valkeyGetReplyFromReader(c, &reply);
+    if (rc == VALKEY_OK && reply != NULL) {
+        reply = drain_attr_reply(c, reply);
+        if (!reply) rc = VALKEY_ERR;
+    }
     if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "get reply failed");
     conn_release(h);
     return rc == VALKEY_OK ? reply : NULL;
@@ -404,6 +426,10 @@ void *avant_redis_get_reply(void *ctx) {
     if (!c) return NULL;
     void *reply = NULL;
     int rc = valkeyGetReply(c, &reply);
+    if (rc == VALKEY_OK) {
+        reply = drain_attr_reply(c, reply);
+        if (!reply) rc = VALKEY_ERR;
+    }
     if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "get reply failed");
     conn_release(h);
     return rc == VALKEY_OK ? reply : NULL;
@@ -842,14 +868,14 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
     void *reply = NULL;
     if (c) {
         errno = 0;
-        reply = valkeyCommandArgv(c, argc, argv, lens);
+        reply = drain_attr_reply(c, valkeyCommandArgv(c, argc, argv, lens));
         if (!reply && c->err && from_idle &&
             (c->err == VALKEY_ERR_EOF ||
              (c->err == VALKEY_ERR_IO && (errno == ECONNRESET || errno == EPIPE)))) {
             valkeyFree(c);
             c = pool_dial(p);
             if (c) {
-                reply = valkeyCommandArgv(c, argc, argv, lens);
+                reply = drain_attr_reply(c, valkeyCommandArgv(c, argc, argv, lens));
             }
         }
         if (!reply && c && c->err) {

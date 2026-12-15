@@ -1545,6 +1545,168 @@ lb.close()
       nil
     })
 
+    t.test("RESP3 attribute frames drained without desync on Client and Pool", () {
+      attr_port_ch = sync.Channel(Int).new(1)
+      attr_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          _ = attr_port_ch.send(listener.port())
+          for ci in 0..3 {
+            if conn = listener.accept() {
+              if ci < 2 {
+                if _ = conn.read(4096) {
+                  _ = conn.write("|1\r\n+ttl\r\n:60\r\n$2\r\nv1\r\n")
+                }
+                if _ = conn.read(4096) {
+                  _ = conn.write("$2\r\nv2\r\n")
+                }
+              } else {
+                if _ = conn.read(4096) {
+                  _ = conn.write("|1\r\n+a\r\n+b\r\n$2\r\np1\r\n|1\r\n+c\r\n+d\r\n$2\r\np2\r\n")
+                }
+              }
+              conn.close()
+            }
+          }
+          listener.close()
+        } else _ {
+          _ = attr_port_ch.send(0)
+        }
+        0
+      }
+      ap = attr_port_ch.recv() ?? 0
+      if ap > 0 {
+        if c = redis.Client.connect("127.0.0.1", ap, 1000) {
+          defer c.close()
+          t.check((c.get("k1") ?? "") == "v1", "Client drains RESP3 attribute frame before real reply")
+          t.check((c.get("k2") ?? "") == "v2", "Client remains synchronized after RESP3 attribute frame")
+        } else e {
+          t.check(false, e.message())
+        }
+        if p = redis.Pool.connect("127.0.0.1", ap, 1000, 1) {
+          defer p.close()
+          t.check((p.get("k1") ?? "") == "v1", "Pool drains RESP3 attribute frame before real reply")
+          t.check((p.get("k2") ?? "") == "v2", "Pool remains synchronized after RESP3 attribute frame")
+        } else e {
+          t.check(false, e.message())
+        }
+        if cp = redis.Client.connect("127.0.0.1", ap, 1000) {
+          defer cp.close()
+          if reps = cp.pipeline([["GET", "k1"], ["GET", "k2"]]) {
+            t.check(reps.size == 2 && (reps[0].as_string() ?? "") == "p1" && (reps[1].as_string() ?? "") == "p2", "Client.pipeline drains buffered RESP3 attribute frames")
+          } else e {
+            t.check(false, e.message())
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+      } else {
+        t.check(false, "attr server failed to bind")
+      }
+      _ = attr_srv.join()
+      nil
+    })
+
+    t.test("peer-closed large write returns RedisError without SIGPIPE", () {
+      sig_port_ch = sync.Channel(Int).new(1)
+      sig_closed_ch = sync.Channel(Bool).new(1)
+      sig_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          _ = sig_port_ch.send(listener.port())
+          if conn = listener.accept() {
+            if _ = conn.read(256) {
+              _ = conn.write("+PONG\r\n")
+            }
+            conn.close()
+          }
+          listener.close()
+        } else _ {
+          _ = sig_port_ch.send(0)
+        }
+        _ = sig_closed_ch.send(true)
+        0
+      }
+      sp = sig_port_ch.recv() ?? 0
+      if sp > 0 {
+        if c = redis.Client.connect("127.0.0.1", sp, 1000) {
+          defer c.close()
+          _ = c.ping()
+          _ = sig_closed_ch.recv()
+          big = "X".repeat(524288)
+          err_returned = switch c.set("k", big) {
+            case redis.RedisError { true }
+            else { false }
+          }
+          t.check(err_returned, "large write on peer-closed socket returns RedisError instead of SIGPIPE")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else {
+        t.check(false, "sigpipe server failed to bind")
+      }
+      _ = sig_srv.join()
+      nil
+    })
+
+    t.test("ClusterClient pipeline rejects empty command before transmitting earlier commands", () {
+      cp_port_ch = sync.Channel(Int).new(1)
+      cp_incr_ch = sync.Channel(Int).new(1)
+      cp_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          cp_port = listener.port()
+          _ = cp_port_ch.send(cp_port)
+          incr_seen = 0
+          if conn = listener.accept() {
+            while true {
+              if raw = conn.read(4096) {
+                if raw.size == 0 {
+                  break
+                }
+                s = raw.to_s()
+                if s.contains("SLOTS") {
+                  _ = conn.write("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:${cp_port}\r\n")
+                } else if s.contains("INCR") {
+                  incr_seen += 1
+                  _ = conn.write(":${incr_seen}\r\n")
+                } else if s.contains("PING") {
+                  _ = conn.write("+PONG\r\n")
+                } else {
+                  _ = conn.write("+OK\r\n")
+                }
+              } else _ {
+                break
+              }
+            }
+            conn.close()
+          }
+          listener.close()
+          _ = cp_incr_ch.send(incr_seen)
+        } else _ {
+          _ = cp_port_ch.send(0)
+          _ = cp_incr_ch.send(-1)
+        }
+        0
+      }
+      cp = cp_port_ch.recv() ?? 0
+      if cp > 0 {
+        if cc = redis.ClusterClient.connect("127.0.0.1:${cp}", 1000) {
+          defer cc.close()
+          if _ = cc.pipeline([["INCR", "k"], []]) {
+            t.check(false, "ClusterClient pipeline with empty command must fail")
+          } else e {
+            t.check(e.message() == "empty command in pipeline", "ClusterClient pipeline reports empty command")
+          }
+          _ = cc.ping()
+        } else e {
+          t.check(false, e.message())
+        }
+      } else {
+        t.check(false, "cluster pipeline server failed to bind")
+      }
+      _ = cp_srv.join()
+      t.check((cp_incr_ch.recv() ?? -1) == 0, "ClusterClient rejected pipeline must not transmit earlier INCR")
+      nil
+    })
+
   } else {
     t.check(false, "server failed to bind")
   }

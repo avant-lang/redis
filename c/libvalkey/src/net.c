@@ -86,7 +86,11 @@ static ssize_t valkeyNetRead(valkeyContext *c, char *buf, size_t bufcap) {
 static ssize_t valkeyNetWrite(valkeyContext *c) {
     ssize_t nwritten;
 
+#ifdef MSG_NOSIGNAL
+    nwritten = send(c->fd, c->obuf, sdslen(c->obuf), MSG_NOSIGNAL);
+#else
     nwritten = send(c->fd, c->obuf, sdslen(c->obuf), 0);
+#endif
     if (nwritten < 0) {
         if ((errno == EWOULDBLOCK && !(c->flags & VALKEY_BLOCK)) || (errno == EINTR)) {
             /* Try again */
