@@ -101,5 +101,5 @@ fn main {
   ops_pool = (total_pool.to_f() / dt_pool).to_i()
 
   rss = read_vmhwm_kib()
-  println("AVANT single_set_get=${ops_sg} single_incr=${ops_incr} pipe16=${ops_pipe} pool8_set_get=${ops_pool} rss_kib=${rss}")
+  print("AVANT single_set_get=${ops_sg} single_incr=${ops_incr} pipe16=${ops_pipe} pool8_set_get=${ops_pool} rss_kib=${rss}\n")
 }

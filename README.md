@@ -32,7 +32,7 @@ fn main {
 
   _ = c.set("greeting", "hello")
   if val = c.get("greeting") {
-    println(val ?? "")
+    print("${val ?? ""}\n")
   }
 }
 ```
@@ -156,7 +156,7 @@ defer sub.close()
 
 sub.subscribe(["events:orders"]) else e { panic(e.message()) }
 if msg = sub.next_message(timeout_ms: 1000) {
-  println("${msg.channel}: ${msg.payload}")
+  print("${msg.channel}: ${msg.payload}\n")
 } else e {
   if err = e { panic(err.message()) }
   // nil error means timeout elapsed with no message
