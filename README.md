@@ -202,14 +202,14 @@ RESP3 out-of-band attribute frames (`|`) are automatically drained before return
 
 ## Benchmarks
 
-Measured against local Docker `redis:7-alpine` (`--save "" --appendonly no`), comparing `avant-redis` (`avant compile --release --cpu=native`) against a direct C client using the same vendored `libvalkey` (`cc -O3 -march=native`), median of 3 rounds:
+Measured against local Docker `redis:7-alpine` (`--save "" --appendonly no`) with Avant v0.85.0 (`avant compile --release --cpu=native`) against a direct C client using the same vendored `libvalkey` (`cc -O3 -march=native`), median of 3 rounds:
 
 | Workload | C (`libvalkey -O3`) | Avant (`--release`) | Avant / C |
 | --- | ---: | ---: | ---: |
-| Single `SET+GET` (ops/s) | 11,026 | 10,427 | **0.95×** |
-| Single `INCR` (ops/s) | 10,929 | 10,970 | **1.00×** |
-| Pipeline-16 (ops/s) | 129,875 | 133,056 | **1.02×** |
-| 8-thread Pool `SET+GET` (ops/s) | 38,430 | 37,374 | **0.97×** |
+| Single `SET+GET` (ops/s) | 10,846 | 10,992 | **1.01×** |
+| Single `INCR` (ops/s) | 11,076 | 10,899 | **0.98×** |
+| Pipeline-16 (ops/s) | 126,172 | 133,611 | **1.06×** |
+| 8-thread Pool `SET+GET` (ops/s) | 37,866 | 37,620 | **0.99×** |
 | Peak RSS (`VmHWM`) | 2.3 MiB | 6.1 MiB | 2.6× |
 
 Reproduce locally against any running Redis/Valkey instance:
