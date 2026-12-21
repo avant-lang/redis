@@ -1,0 +1,107 @@
+// Live integration test against a real Redis/Valkey server.
+// Run with: REDIS_HOST=127.0.0.1 REDIS_PORT=26379 avant run tests/live_redis.av
+import std.process
+import std.sync
+import std.testing
+import redis
+
+fn main {
+  host = process.env("REDIS_HOST") ?? "127.0.0.1"
+  port_str = process.env("REDIS_PORT") ?? "6379"
+  port = port_str.to_i() ?? 6379
+
+  t = testing.Test.new()
+
+  t.test("Client CRUD, RESP3, pipeline against live Redis", () {
+    c = redis.connect(host, port, 3000) else e {
+      t.check(false, "connect failed: ${e.message()}")
+      return nil
+    }
+    defer c.close()
+    t.check((c.ping() ?? "") == "PONG", "live PING")
+    c.set("avant:live:k", "hello") else e {
+      t.check(false, e.message())
+      return nil
+    }
+    t.check((c.get("avant:live:k") ?? "") == "hello", "live GET")
+    t.check((c.incr("avant:live:cnt") ?? 0) >= 1, "live INCR")
+    _ = c.del("avant:live:k")
+    _ = c.del("avant:live:cnt")
+    if reps = c.pipeline([["SET", "avant:live:p1", "a"], ["GET", "avant:live:p1"], ["DEL", "avant:live:p1"]]) {
+      t.check(reps.size == 3 && (reps[1].as_string() ?? "") == "a", "live pipeline")
+    } else e {
+      t.check(false, e.message())
+    }
+    if h = c.hello(3) {
+      t.check(!h.is_nil(), "live HELLO 3")
+    } else e {
+      t.check(false, e.message())
+    }
+    nil
+  })
+
+  t.test("Pool db selection, RESP3, pipeline, and concurrency against live Redis", () {
+    p = redis.connect_pool(host, port, 3000, 8, "", "", 1, 3) else e {
+      t.check(false, "pool connect failed: ${e.message()}")
+      return nil
+    }
+    defer p.close()
+    t.check((p.ping() ?? "") == "PONG", "live pool PING on db=1 RESP3")
+    if reps = p.pipeline([["SET", "avant:pool:k", "v"], ["GET", "avant:pool:k"], ["DEL", "avant:pool:k"]]) {
+      t.check(reps.size == 3 && (reps[1].as_string() ?? "") == "v", "live pool pipeline")
+    } else e {
+      t.check(false, e.message())
+    }
+    tasks: Array(JoinHandle(Bool)) = []
+    for i in 0..8 {
+      idx = i
+      tasks.push(spawn {
+        key = "avant:pool:w:${idx}"
+        ok = true
+        for _j in 0..50 {
+          _ = _j
+          if switch p.set(key, "ok") { case redis.RedisError { true } else { false } } { ok = false }
+          if (p.get(key) ?? "") != "ok" { ok = false }
+        }
+        _ = p.del(key)
+        ok
+      })
+    }
+    all_ok = true
+    for task in tasks {
+      if !(task.join() ?? false) { all_ok = false }
+    }
+    t.check(all_ok, "live pool 8 concurrent tasks")
+    nil
+  })
+
+  t.test("Client Pub/Sub live roundtrip", () {
+    sub = redis.connect(host, port, 3000) else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer sub.close()
+    sub.subscribe(["avant:live:ch"]) else e {
+      t.check(false, e.message())
+      return nil
+    }
+    pub_task = spawn {
+      if pc = redis.connect(host, port, 3000) {
+        defer pc.close()
+        _ = pc.publish("avant:live:ch", "hello-pubsub")
+      }
+      0
+    }
+    if msg = sub.next_message(2000) {
+      t.check(msg.kind == "message" && msg.channel == "avant:live:ch" && msg.payload == "hello-pubsub", "live Pub/Sub message received")
+    } else e {
+      t.check(false, "live Pub/Sub failed")
+      _ = e
+    }
+    _ = pub_task.join()
+    _ = sub.unsubscribe(["avant:live:ch"])
+    nil
+  })
+
+  t.finish()
+}

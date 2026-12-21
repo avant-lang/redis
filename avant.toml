@@ -24,4 +24,4 @@ include = ["c/libvalkey/include", "c/libvalkey/include/valkey", "c/libvalkey/src
 
 [coverage]
 include = ["."]
-exclude = ["tests"]
+exclude = ["tests", "bench"]

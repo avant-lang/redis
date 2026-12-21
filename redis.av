@@ -7,9 +7,9 @@ lib ValkeyC {
   fun blocking avant_redis_connect(host: String, port: Int32, timeout_ms: Int): Ptr(Void)?
   fun blocking avant_redis_connect_unix(path: String, timeout_ms: Int): Ptr(Void)?
   fun avant_redis_last_err: Ptr(UInt8)
+  fun avant_redis_last_timed_out: Int32
   fun avant_redis_set_timeout(ctx: Ptr(Void), timeout_ms: Int): Int32
   fun avant_redis_free(ctx: Ptr(Void))
-  fun avant_redis_errstr(ctx: Ptr(Void)): Ptr(UInt8)
   fun blocking avant_redis_command1(ctx: Ptr(Void), a0: String, l0: Int): Ptr(Void)?
   fun blocking avant_redis_command2(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int): Ptr(Void)?
   fun blocking avant_redis_command3(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int, a2: String, l2: Int): Ptr(Void)?
@@ -19,17 +19,16 @@ lib ValkeyC {
   fun avant_redis_append_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Int32
   fun avant_redis_get_reply_buffered(ctx: Ptr(Void)): Ptr(Void)?
   fun blocking avant_redis_get_reply(ctx: Ptr(Void)): Ptr(Void)?
+  fun blocking avant_redis_get_reply_timeout(ctx: Ptr(Void), timeout_ms: Int): Ptr(Void)?
 
   fun blocking avant_redis_cluster_connect(initial_nodes: String, timeout_ms: Int, username: String, password: String): Ptr(Void)?
   fun avant_redis_cluster_set_timeout(ctx: Ptr(Void), timeout_ms: Int): Int32
   fun avant_redis_cluster_free(ctx: Ptr(Void))
-  fun avant_redis_cluster_errstr(ctx: Ptr(Void)): Ptr(UInt8)
   fun blocking avant_redis_cluster_command_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
   fun blocking avant_redis_cluster_append_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Int32
   fun blocking avant_redis_cluster_get_reply(ctx: Ptr(Void)): Ptr(Void)?
   fun blocking avant_redis_cluster_reset(ctx: Ptr(Void))
   fun blocking avant_redis_cluster_update_slotmap(ctx: Ptr(Void)): Int32
-  fun avant_redis_cluster_slot_by_key(key: String): Int32
 
   fun avant_redis_reply_type(r: Ptr(Void)): Int32
   fun avant_redis_reply_int(r: Ptr(Void)): Int
@@ -40,9 +39,16 @@ lib ValkeyC {
   fun avant_redis_reply_element(r: Ptr(Void), idx: Int): Ptr(Void)?
   fun avant_redis_reply_free(r: Ptr(Void))
 
-  fun blocking avant_redis_pool_new(host: String, port: Int32, timeout_ms: Int, max_conns: Int32): Int
+  fun blocking avant_redis_pool_new(host: String, port: Int32, timeout_ms: Int, max_conns: Int32, username: String, password: String, db: Int32, proto_ver: Int32): Int
   fun blocking avant_redis_pool_close(pool_id: Int)
+  fun blocking avant_redis_pool_command1(pool_id: Int, a0: String, l0: Int): Ptr(Void)?
+  fun blocking avant_redis_pool_command2(pool_id: Int, a0: String, l0: Int, a1: String, l1: Int): Ptr(Void)?
+  fun blocking avant_redis_pool_command3(pool_id: Int, a0: String, l0: Int, a1: String, l1: Int, a2: String, l2: Int): Ptr(Void)?
   fun blocking avant_redis_pool_command_packed(pool_id: Int, pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
+  fun blocking avant_redis_pool_pipeline_packed(pool_id: Int, pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
+  fun avant_redis_batch_len(b: Ptr(Void)): Int32
+  fun avant_redis_batch_get(b: Ptr(Void), idx: Int): Ptr(Void)?
+  fun avant_redis_batch_free(b: Ptr(Void))
 }
 
 const reply_string = 1
@@ -64,6 +70,13 @@ pub struct RedisError: Error {
   pub fn message: String {
     self.msg
   }
+}
+
+pub struct PubSubMessage {
+  pub kind: String
+  pub pattern: String
+  pub channel: String
+  pub payload: String
 }
 
 pub enum Reply {
@@ -595,6 +608,138 @@ pub class Client: Commands {
   pub fn hello(proto_ver: Int = 3): Reply | RedisError {
     self.command(["HELLO", "${proto_ver}"])
   }
+
+  fn send_pubsub_cmd(verb: String, targets: Array(String)): Void | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    args: Array(String) = [verb]
+    for tgt in targets {
+      args.push(tgt)
+    }
+    packed = pack_args(args)
+    rc = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Int32 {
+      ValkeyC.avant_redis_append_packed(c, ptr, plen)
+    })
+    if rc.to_i() != 0 {
+      return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+    }
+    drain_all = targets.size == 0 && (verb == "UNSUBSCRIBE" || verb == "PUNSUBSCRIBE")
+    acks = if targets.size > 0 { targets.size } else { 1 }
+    if drain_all {
+      while true {
+        if r = ValkeyC.avant_redis_get_reply(c) {
+          defer ValkeyC.avant_redis_reply_free(r)
+          dec = decode_reply(r)?
+          elems_opt = switch dec {
+            case array (a) { a }
+            case push (a) { a }
+            else { nil }
+          }
+          if elems = elems_opt {
+            if elems.size >= 3 {
+              kind = elems[0].as_string() ?? ""
+              if kind == "unsubscribe" || kind == "punsubscribe" {
+                rem = elems[2].as_int() ?? 0
+                if rem == 0 {
+                  break
+                }
+                continue
+              }
+            }
+          }
+          break
+        } else {
+          return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+        }
+      }
+    } else {
+      for _i in 0..acks {
+        _ = _i
+        if r = ValkeyC.avant_redis_get_reply(c) {
+          defer ValkeyC.avant_redis_reply_free(r)
+          _ = decode_reply(r)?
+        } else {
+          return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+        }
+      }
+    }
+    nil
+  }
+
+  pub fn subscribe(channels: Array(String)): Void | RedisError {
+    if channels.size == 0 {
+      return RedisError { msg: "subscribe requires at least one channel" }
+    }
+    self.send_pubsub_cmd("SUBSCRIBE", channels)
+  }
+
+  pub fn psubscribe(patterns: Array(String)): Void | RedisError {
+    if patterns.size == 0 {
+      return RedisError { msg: "psubscribe requires at least one pattern" }
+    }
+    self.send_pubsub_cmd("PSUBSCRIBE", patterns)
+  }
+
+  pub fn unsubscribe(channels: Array(String) = []): Void | RedisError {
+    self.send_pubsub_cmd("UNSUBSCRIBE", channels)
+  }
+
+  pub fn punsubscribe(patterns: Array(String) = []): Void | RedisError {
+    self.send_pubsub_cmd("PUNSUBSCRIBE", patterns)
+  }
+
+  pub fn next_message(timeout_ms: Int = 0): PubSubMessage? | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if timeout_ms < 0 {
+      return RedisError { msg: "invalid timeout" }
+    }
+    deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
+    while true {
+      wait_ms = timeout_ms
+      if timeout_ms > 0 {
+        wait_ms = deadline - now_ms()
+        if wait_ms <= 0 {
+          return nil
+        }
+      }
+      r_opt = ValkeyC.avant_redis_get_reply_timeout(c, wait_ms)
+      if r = r_opt {
+        defer ValkeyC.avant_redis_reply_free(r)
+        dec = decode_reply(r)?
+        elems_opt = switch dec {
+          case array (a) { a }
+          case push (a) { a }
+          else { nil }
+        }
+        if elems = elems_opt {
+          if elems.size >= 3 {
+            kind = elems[0].as_string() ?? ""
+            if kind == "message" && elems.size >= 3 {
+              return PubSubMessage {
+                kind: kind,
+                pattern: "",
+                channel: elems[1].as_string() ?? "",
+                payload: elems[2].as_string() ?? "",
+              }
+            }
+            if kind == "pmessage" && elems.size >= 4 {
+              return PubSubMessage {
+                kind: kind,
+                pattern: elems[1].as_string() ?? "",
+                channel: elems[2].as_string() ?? "",
+                payload: elems[3].as_string() ?? "",
+              }
+            }
+          }
+        }
+        continue
+      }
+      if ValkeyC.avant_redis_last_timed_out().to_i() != 0 {
+        return nil
+      }
+      return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+    }
+    nil
+  }
 }
 
 pub class ClusterClient: Commands {
@@ -760,7 +905,7 @@ pub fn connect_unix(path: String, timeout_ms: Int = 5000): Client | RedisError {
 }
 
 pub const class Pool: Commands {
-  pub id: Int
+  id: Int
 
   fn initialize(self.id) {
     pid = self.id
@@ -769,9 +914,18 @@ pub const class Pool: Commands {
     })
   }
 
-  pub fn self.connect(host: String, port: Int = 6379, timeout_ms: Int = 5000, max_conns: Int = 8): Pool | RedisError {
-    if has_nul(host) {
-      return RedisError { msg: "invalid host: embedded NUL byte" }
+  pub fn self.connect(
+    host: String,
+    port: Int = 6379,
+    timeout_ms: Int = 5000,
+    max_conns: Int = 8,
+    username: String = "",
+    password: String = "",
+    db: Int = 0,
+    proto_ver: Int = 2
+  ): Pool | RedisError {
+    if has_nul(host) || has_nul(username) || has_nul(password) {
+      return RedisError { msg: "invalid pool parameter: embedded NUL byte" }
     }
     if port < 1 || port > 65535 {
       return RedisError { msg: "invalid port" }
@@ -779,7 +933,19 @@ pub const class Pool: Commands {
     if max_conns < 1 || max_conns > 2147483647 {
       return RedisError { msg: "invalid pool configuration" }
     }
-    pid = ValkeyC.avant_redis_pool_new(host, port.to_i32(), timeout_ms, max_conns.to_i32())
+    if db < 0 || db > 2147483647 || (proto_ver != 2 && proto_ver != 3) {
+      return RedisError { msg: "invalid pool configuration" }
+    }
+    pid = ValkeyC.avant_redis_pool_new(
+      host,
+      port.to_i32(),
+      timeout_ms,
+      max_conns.to_i32(),
+      username,
+      password,
+      db.to_i32(),
+      proto_ver.to_i32()
+    )
     if pid > 0 {
       return Pool.new(pid)
     }
@@ -792,24 +958,142 @@ pub const class Pool: Commands {
   }
 
   pub fn command(args: Array(String)): Reply | RedisError {
-    if args.size == 0 {
+    n = args.size
+    if n == 0 {
       return RedisError { msg: "empty command" }
     }
-    packed = pack_args(args)
     pid = self.id
-    reply_ptr = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Ptr(Void)? {
-      ValkeyC.avant_redis_pool_command_packed(pid, ptr, plen)
-    })
+    reply_ptr: Ptr(Void)? = nil
+    if n == 1 {
+      a0 = args[0]
+      reply_ptr = ValkeyC.avant_redis_pool_command1(pid, a0, a0.size)
+    } else if n == 2 {
+      a0 = args[0]
+      a1 = args[1]
+      reply_ptr = ValkeyC.avant_redis_pool_command2(pid, a0, a0.size, a1, a1.size)
+    } else if n == 3 {
+      a0 = args[0]
+      a1 = args[1]
+      a2 = args[2]
+      reply_ptr = ValkeyC.avant_redis_pool_command3(pid, a0, a0.size, a1, a1.size, a2, a2.size)
+    } else {
+      packed = pack_args(args)
+      reply_ptr = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Ptr(Void)? {
+        ValkeyC.avant_redis_pool_command_packed(pid, ptr, plen)
+      })
+    }
     if r = reply_ptr {
       defer ValkeyC.avant_redis_reply_free(r)
       return decode_reply(r)
     }
     RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
+
+  pub fn get(key: String): String? | RedisError {
+    if r = ValkeyC.avant_redis_pool_command2(self.id, "GET", 3, key, key.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      dec = decode_reply(r)?
+      return dec.as_string()
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn set(key: String, value: String): Void | RedisError {
+    if r = ValkeyC.avant_redis_pool_command3(self.id, "SET", 3, key, key.size, value, value.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      _ = decode_reply(r)?
+      return
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn del(key: String): Int | RedisError {
+    if r = ValkeyC.avant_redis_pool_command2(self.id, "DEL", 3, key, key.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      dec = decode_reply(r)?
+      return dec.as_int() ?? 0
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn incr(key: String): Int | RedisError {
+    if r = ValkeyC.avant_redis_pool_command2(self.id, "INCR", 4, key, key.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      dec = decode_reply(r)?
+      return dec.as_int() ?? 0
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn pipeline(cmds: Array(Array(String))): Array(Reply) | RedisError {
+    if cmds.size == 0 {
+      return RedisError { msg: "empty pipeline" }
+    }
+    total = 4
+    for cmd in cmds {
+      if cmd.size == 0 {
+        return RedisError { msg: "empty command in pipeline" }
+      }
+      total += 8
+      for a in cmd {
+        total += 4 + a.size
+      }
+    }
+    batch_buf = Buf.new(total)
+    batch_buf.push_i32_le(cmds.size)
+    for cmd in cmds {
+      cmd_len = 4
+      for a in cmd {
+        cmd_len += 4 + a.size
+      }
+      batch_buf.push_i32_le(cmd_len)
+      batch_buf.push_i32_le(cmd.size)
+      for a in cmd {
+        batch_buf.push_i32_le(a.size)
+        batch_buf.push_str(a)
+      }
+    }
+    pid = self.id
+    batch_opt = ffi.with_buf_bytes(batch_buf, (ptr: Ptr(UInt8), plen: Int): Ptr(Void)? {
+      ValkeyC.avant_redis_pool_pipeline_packed(pid, ptr, plen)
+    })
+    if b = batch_opt {
+      defer ValkeyC.avant_redis_batch_free(b)
+      cnt = ValkeyC.avant_redis_batch_len(b).to_i()
+      out: Array(Reply) = []
+      out.reserve(cnt)
+      first_err: RedisError? = nil
+      for i in 0..cnt {
+        if r = ValkeyC.avant_redis_batch_get(b, i) {
+          if dec = decode_reply(r) {
+            out.push(dec)
+          } else err {
+            if first_err.is_nil() {
+              first_err = err
+            }
+          }
+        }
+      }
+      if err = first_err {
+        return err
+      }
+      return out
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
 }
 
-pub fn connect_pool(host: String, port: Int = 6379, timeout_ms: Int = 5000, max_conns: Int = 8): Pool | RedisError {
-  Pool.connect(host, port, timeout_ms, max_conns)
+pub fn connect_pool(
+  host: String,
+  port: Int = 6379,
+  timeout_ms: Int = 5000,
+  max_conns: Int = 8,
+  username: String = "",
+  password: String = "",
+  db: Int = 0,
+  proto_ver: Int = 2
+): Pool | RedisError {
+  Pool.connect(host, port, timeout_ms, max_conns, username, password, db, proto_ver)
 }
 
 pub fn connect_cluster(initial_nodes: String, timeout_ms: Int = 5000, username: String = "", password: String = ""): ClusterClient | RedisError {

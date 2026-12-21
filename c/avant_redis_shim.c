@@ -6,12 +6,14 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
 
 static _Thread_local char g_last_err[256];
+static _Thread_local int g_last_timed_out = 0;
 
 static void set_err(const char *src) {
     if (!src || !src[0]) src = "unknown valkey/redis error";
@@ -23,6 +25,10 @@ static void set_err(const char *src) {
 
 const char *avant_redis_last_err(void) {
     return g_last_err;
+}
+
+int32_t avant_redis_last_timed_out(void) {
+    return (int32_t)g_last_timed_out;
 }
 
 static struct timeval ms_to_tv(int64_t ms) {
@@ -37,6 +43,7 @@ static struct timeval ms_to_tv(int64_t ms) {
 typedef struct {
     pthread_mutex_t mu;
     valkeyContext *c;
+    int64_t timeout_ms;
     int refcount;
     int closed;
 } AvantRedisConn;
@@ -166,7 +173,9 @@ void *avant_redis_connect(const char *host, int32_t port, int64_t timeout_ms) {
     }
     valkeySetPushCallback(c, NULL);
     g_last_err[0] = '\0';
-    return conn_wrap(c);
+    AvantRedisConn *h = conn_wrap(c);
+    if (h) h->timeout_ms = timeout_ms;
+    return h;
 }
 
 void *avant_redis_connect_unix(const char *path, int64_t timeout_ms) {
@@ -195,7 +204,9 @@ void *avant_redis_connect_unix(const char *path, int64_t timeout_ms) {
     }
     valkeySetPushCallback(c, NULL);
     g_last_err[0] = '\0';
-    return conn_wrap(c);
+    AvantRedisConn *h = conn_wrap(c);
+    if (h) h->timeout_ms = timeout_ms;
+    return h;
 }
 
 int32_t avant_redis_set_timeout(void *ctx, int64_t timeout_ms) {
@@ -211,7 +222,13 @@ int32_t avant_redis_set_timeout(void *ctx, int64_t timeout_ms) {
     valkeyContext *c = conn_acquire(h);
     if (!c) return -1;
     int rc = valkeySetTimeout(c, ms_to_tv(timeout_ms));
-    if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "set_timeout failed");
+    if (rc == VALKEY_OK) {
+        pthread_mutex_lock(&h->mu);
+        h->timeout_ms = timeout_ms;
+        pthread_mutex_unlock(&h->mu);
+    } else {
+        set_err(c->err ? c->errstr : "set_timeout failed");
+    }
     conn_release(h);
     return (int32_t)rc;
 }
@@ -227,16 +244,6 @@ void avant_redis_free(void *ctx) {
     h->closed = 1;
     pthread_mutex_unlock(&h->mu);
     conn_release(h);
-}
-
-const char *avant_redis_errstr(void *ctx) {
-    if (!ctx) return "connection closed";
-    AvantRedisConn *h = (AvantRedisConn *)ctx;
-    valkeyContext *c = conn_acquire(h);
-    if (!c) return g_last_err;
-    if (c->err) set_err(c->errstr);
-    conn_release(h);
-    return g_last_err;
 }
 
 #define AVANT_REDIS_STACK_ARGC 16
@@ -405,6 +412,27 @@ int32_t avant_redis_append_packed(void *ctx, const uint8_t *pack, int64_t pack_l
     return (int32_t)rc;
 }
 
+/* Non-blocking variant of drain_attr_reply: only reads already-buffered frames
+ * from the reader so non-blocking FFI calls never stall a GC safepoint. */
+static void *drain_attr_reply_buffered(valkeyContext *c, void *reply) {
+    int drained = 0;
+    while (reply && ((valkeyReply *)reply)->type == VALKEY_REPLY_ATTR) {
+        freeReplyObject(reply);
+        reply = NULL;
+        if (++drained > 64) {
+            c->err = VALKEY_ERR_PROTOCOL;
+            snprintf(c->errstr, sizeof(c->errstr), "too many RESP3 attribute frames");
+            set_err(c->errstr);
+            return NULL;
+        }
+        int rc = valkeyGetReplyFromReader(c, &reply);
+        if (rc != VALKEY_OK || !reply) {
+            return NULL;
+        }
+    }
+    return reply;
+}
+
 void *avant_redis_get_reply_buffered(void *ctx) {
     AvantRedisConn *h = (AvantRedisConn *)ctx;
     valkeyContext *c = conn_acquire(h);
@@ -412,10 +440,10 @@ void *avant_redis_get_reply_buffered(void *ctx) {
     void *reply = NULL;
     int rc = valkeyGetReplyFromReader(c, &reply);
     if (rc == VALKEY_OK && reply != NULL) {
-        reply = drain_attr_reply(c, reply);
-        if (!reply) rc = VALKEY_ERR;
+        reply = drain_attr_reply_buffered(c, reply);
+    } else if (rc != VALKEY_OK) {
+        set_err(c->err ? c->errstr : "get reply failed");
     }
-    if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "get reply failed");
     conn_release(h);
     return rc == VALKEY_OK ? reply : NULL;
 }
@@ -431,6 +459,50 @@ void *avant_redis_get_reply(void *ctx) {
         if (!reply) rc = VALKEY_ERR;
     }
     if (rc != VALKEY_OK) set_err(c->err ? c->errstr : "get reply failed");
+    conn_release(h);
+    return rc == VALKEY_OK ? reply : NULL;
+}
+
+void *avant_redis_get_reply_timeout(void *ctx, int64_t timeout_ms) {
+    g_last_timed_out = 0;
+    if (timeout_ms < 0) {
+        set_err("invalid timeout");
+        return NULL;
+    }
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return NULL;
+    pthread_mutex_lock(&h->mu);
+    int64_t prev_ms = h->timeout_ms;
+    pthread_mutex_unlock(&h->mu);
+    int changed_tv = 0;
+    if (timeout_ms != prev_ms) {
+        if (valkeySetTimeout(c, ms_to_tv(timeout_ms)) != VALKEY_OK) {
+            set_err(c->err ? c->errstr : "set timeout failed");
+            conn_release(h);
+            return NULL;
+        }
+        changed_tv = 1;
+    }
+    errno = 0;
+    void *reply = NULL;
+    int rc = valkeyGetReply(c, &reply);
+    if (rc == VALKEY_OK) {
+        reply = drain_attr_reply(c, reply);
+        if (!reply) rc = VALKEY_ERR;
+    }
+    if (rc != VALKEY_OK) {
+        if (c->err == VALKEY_ERR_IO && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
+            g_last_timed_out = 1;
+            c->err = 0;
+            c->errstr[0] = '\0';
+        } else {
+            set_err(c->err ? c->errstr : "get reply failed");
+        }
+    }
+    if (changed_tv && !c->err) {
+        (void)valkeySetTimeout(c, ms_to_tv(prev_ms));
+    }
     conn_release(h);
     return rc == VALKEY_OK ? reply : NULL;
 }
@@ -497,16 +569,6 @@ void avant_redis_cluster_free(void *ctx) {
     h->closed = 1;
     pthread_mutex_unlock(&h->mu);
     cluster_release(h);
-}
-
-const char *avant_redis_cluster_errstr(void *ctx) {
-    if (!ctx) return "cluster connection closed";
-    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
-    valkeyClusterContext *cc = cluster_acquire(h);
-    if (!cc) return g_last_err;
-    if (cc->err) set_err(cc->errstr);
-    cluster_release(h);
-    return g_last_err;
 }
 
 void *avant_redis_cluster_command_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
@@ -584,11 +646,6 @@ int32_t avant_redis_cluster_update_slotmap(void *ctx) {
     return (int32_t)rc;
 }
 
-int32_t avant_redis_cluster_slot_by_key(const char *key) {
-    if (!key) return 0;
-    return (int32_t)valkeyClusterGetSlotByKey((char *)key);
-}
-
 /* ---- Reply Accessors (RESP2 + RESP3) ---- */
 
 int32_t avant_redis_reply_type(void *r) {
@@ -637,7 +694,11 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     char host[256];
+    char username[128];
+    char password[256];
     int32_t port;
+    int32_t db;
+    int32_t proto_ver;
     int64_t timeout_ms;
     int32_t max_conns;
     int32_t idle_count;
@@ -651,6 +712,21 @@ typedef struct {
 static pthread_mutex_t g_pools_mu = PTHREAD_MUTEX_INITIALIZER;
 static AvantRedisPool *g_pools[AVANT_REDIS_MAX_POOLS];
 static uint64_t g_pool_gen = 1;
+
+static int pool_run_init_cmd(valkeyContext *c, int argc, const char **argv, const size_t *lens) {
+    valkeyReply *r = (valkeyReply *)drain_attr_reply(c, valkeyCommandArgv(c, argc, argv, lens));
+    if (!r) {
+        set_err(c->err ? c->errstr : "pool connection init failed");
+        return -1;
+    }
+    if (r->type == VALKEY_REPLY_ERROR) {
+        set_err(r->str ? r->str : "pool connection init error");
+        freeReplyObject(r);
+        return -1;
+    }
+    freeReplyObject(r);
+    return 0;
+}
 
 static valkeyContext *pool_dial(AvantRedisPool *p) {
     valkeyContext *c = (p->timeout_ms > 0)
@@ -673,12 +749,70 @@ static valkeyContext *pool_dial(AvantRedisPool *p) {
         }
     }
     valkeySetPushCallback(c, NULL);
+
+    if (p->proto_ver == 3) {
+        if (p->password[0]) {
+            const char *u = p->username[0] ? p->username : "default";
+            const char *argv[5] = {"HELLO", "3", "AUTH", u, p->password};
+            size_t lens[5] = {5, 1, 4, strlen(u), strlen(p->password)};
+            if (pool_run_init_cmd(c, 5, argv, lens) != 0) {
+                valkeyFree(c);
+                return NULL;
+            }
+        } else {
+            const char *argv[2] = {"HELLO", "3"};
+            size_t lens[2] = {5, 1};
+            if (pool_run_init_cmd(c, 2, argv, lens) != 0) {
+                valkeyFree(c);
+                return NULL;
+            }
+        }
+    } else if (p->password[0]) {
+        if (p->username[0]) {
+            const char *argv[3] = {"AUTH", p->username, p->password};
+            size_t lens[3] = {4, strlen(p->username), strlen(p->password)};
+            if (pool_run_init_cmd(c, 3, argv, lens) != 0) {
+                valkeyFree(c);
+                return NULL;
+            }
+        } else {
+            const char *argv[2] = {"AUTH", p->password};
+            size_t lens[2] = {4, strlen(p->password)};
+            if (pool_run_init_cmd(c, 2, argv, lens) != 0) {
+                valkeyFree(c);
+                return NULL;
+            }
+        }
+    }
+    if (p->db > 0) {
+        char db_buf[32];
+        int n = snprintf(db_buf, sizeof(db_buf), "%d", (int)p->db);
+        const char *argv[2] = {"SELECT", db_buf};
+        size_t lens[2] = {6, (size_t)n};
+        if (pool_run_init_cmd(c, 2, argv, lens) != 0) {
+            valkeyFree(c);
+            return NULL;
+        }
+    }
     return c;
 }
 
-int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms, int32_t max_conns) {
-    if (!host || !host[0] || port < 1 || port > 65535 || max_conns <= 0 || timeout_ms < 0) {
+int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms, int32_t max_conns,
+                             const char *username, const char *password, int32_t db, int32_t proto_ver) {
+    if (!host || !host[0] || port < 1 || port > 65535 || max_conns <= 0 || timeout_ms < 0 ||
+        db < 0 || (proto_ver != 2 && proto_ver != 3)) {
         set_err("invalid pool configuration");
+        return 0;
+    }
+    size_t hlen = strlen(host);
+    size_t ulen = username ? strlen(username) : 0;
+    size_t plen = password ? strlen(password) : 0;
+    if (hlen >= 256) {
+        set_err("redis host name too long");
+        return 0;
+    }
+    if (ulen >= 128 || plen >= 256) {
+        set_err("redis credentials too long");
         return 0;
     }
     AvantRedisPool *p = (AvantRedisPool *)calloc(1, sizeof(AvantRedisPool));
@@ -692,16 +826,12 @@ int64_t avant_redis_pool_new(const char *host, int32_t port, int64_t timeout_ms,
     pthread_condattr_setclock(&cv_attr, CLOCK_MONOTONIC);
     pthread_cond_init(&p->cv, &cv_attr);
     pthread_condattr_destroy(&cv_attr);
-    size_t hlen = strlen(host);
-    if (hlen >= sizeof(p->host)) {
-        pthread_cond_destroy(&p->cv);
-        pthread_mutex_destroy(&p->mu);
-        free(p);
-        set_err("redis host name too long");
-        return 0;
-    }
     memcpy(p->host, host, hlen + 1);
+    if (ulen > 0) memcpy(p->username, username, ulen + 1);
+    if (plen > 0) memcpy(p->password, password, plen + 1);
     p->port = port;
+    p->db = db;
+    p->proto_ver = proto_ver;
     p->timeout_ms = timeout_ms;
     p->max_conns = max_conns;
     p->idle = (valkeyContext **)calloc((size_t)max_conns, sizeof(valkeyContext *));
@@ -779,30 +909,19 @@ void avant_redis_pool_close(int64_t pool_id) {
     free(p);
 }
 
-void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int64_t pack_len) {
+static int pool_checkout(int64_t pool_id, AvantRedisPool **out_p, valkeyContext **out_c, int *out_from_idle) {
     int slot = (int)(pool_id & 0xff);
     uint64_t gen = (uint64_t)pool_id >> 8;
     if (pool_id <= 0 || slot <= 0 || slot >= AVANT_REDIS_MAX_POOLS || gen == 0) {
         set_err("pool closed");
-        return NULL;
+        return -1;
     }
-    int argc = 0;
-    const char *s_argv[AVANT_REDIS_STACK_ARGC];
-    size_t s_lens[AVANT_REDIS_STACK_ARGC];
-    const char **argv = NULL;
-    size_t *lens = NULL;
-    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
-        set_err("invalid command arguments");
-        return NULL;
-    }
-
     pthread_mutex_lock(&g_pools_mu);
     AvantRedisPool *p = g_pools[slot];
     if (!p || p->gen != gen) {
         pthread_mutex_unlock(&g_pools_mu);
-        if (argv != s_argv) { free(argv); free(lens); }
         set_err("pool closed");
-        return NULL;
+        return -1;
     }
     pthread_mutex_lock(&p->mu);
     pthread_mutex_unlock(&g_pools_mu);
@@ -845,9 +964,8 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
                 pthread_cond_broadcast(&p->cv);
             }
             pthread_mutex_unlock(&p->mu);
-            if (argv != s_argv) { free(argv); free(lens); }
             set_err("pool acquire timeout");
-            return NULL;
+            return -1;
         }
     }
     if (p->closed) {
@@ -855,37 +973,18 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
             pthread_cond_broadcast(&p->cv);
         }
         pthread_mutex_unlock(&p->mu);
-        if (argv != s_argv) { free(argv); free(lens); }
         set_err("pool closed");
-        return NULL;
+        return -1;
     }
     pthread_mutex_unlock(&p->mu);
 
-    int from_idle = (c != NULL);
-    if (!c) {
-        c = pool_dial(p);
-    }
-    void *reply = NULL;
-    if (c) {
-        errno = 0;
-        reply = drain_attr_reply(c, valkeyCommandArgv(c, argc, argv, lens));
-        if (!reply && c->err && from_idle &&
-            (c->err == VALKEY_ERR_EOF ||
-             (c->err == VALKEY_ERR_IO && (errno == ECONNRESET || errno == EPIPE)))) {
-            valkeyFree(c);
-            c = pool_dial(p);
-            if (c) {
-                reply = drain_attr_reply(c, valkeyCommandArgv(c, argc, argv, lens));
-            }
-        }
-        if (!reply && c && c->err) {
-            set_err(c->errstr);
-            valkeyFree(c);
-            c = NULL;
-        }
-    }
-    if (argv != s_argv) { free(argv); free(lens); }
+    *out_p = p;
+    *out_from_idle = (c != NULL);
+    *out_c = c ? c : pool_dial(p);
+    return 0;
+}
 
+static void pool_checkin(AvantRedisPool *p, valkeyContext *c) {
     pthread_mutex_lock(&p->mu);
     p->active_count--;
     if (c) {
@@ -901,6 +1000,198 @@ void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int6
         pthread_cond_signal(&p->cv);
     }
     pthread_mutex_unlock(&p->mu);
+}
 
+static void *pool_exec_argv(int64_t pool_id, int argc, const char **argv, const size_t *lens) {
+    AvantRedisPool *p = NULL;
+    valkeyContext *c = NULL;
+    int from_idle = 0;
+    if (pool_checkout(pool_id, &p, &c, &from_idle) != 0) {
+        return NULL;
+    }
+    void *reply = NULL;
+    if (c) {
+        errno = 0;
+        reply = drain_attr_reply(c, valkeyCommandArgv(c, argc, argv, lens));
+        if (!reply && c->err && from_idle &&
+            (c->err == VALKEY_ERR_EOF ||
+             (c->err == VALKEY_ERR_IO && (errno == ECONNRESET || errno == EPIPE)))) {
+            valkeyFree(c);
+            c = pool_dial(p);
+            if (c) {
+                reply = drain_attr_reply(c, valkeyCommandArgv(c, argc, argv, lens));
+            }
+        }
+        if (!reply && c) {
+            set_err(c->err ? c->errstr : "command failed");
+            valkeyFree(c);
+            c = NULL;
+        }
+    }
+    pool_checkin(p, c);
     return reply;
+}
+
+void *avant_redis_pool_command1(int64_t pool_id, const char *a0, int64_t l0) {
+    const char *argv[1] = {a0};
+    size_t lens[1] = {(size_t)l0};
+    return pool_exec_argv(pool_id, 1, argv, lens);
+}
+
+void *avant_redis_pool_command2(int64_t pool_id, const char *a0, int64_t l0, const char *a1, int64_t l1) {
+    const char *argv[2] = {a0, a1};
+    size_t lens[2] = {(size_t)l0, (size_t)l1};
+    return pool_exec_argv(pool_id, 2, argv, lens);
+}
+
+void *avant_redis_pool_command3(int64_t pool_id, const char *a0, int64_t l0, const char *a1, int64_t l1,
+                                const char *a2, int64_t l2) {
+    const char *argv[3] = {a0, a1, a2};
+    size_t lens[3] = {(size_t)l0, (size_t)l1, (size_t)l2};
+    return pool_exec_argv(pool_id, 3, argv, lens);
+}
+
+void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int64_t pack_len) {
+    int argc = 0;
+    const char *s_argv[AVANT_REDIS_STACK_ARGC];
+    size_t s_lens[AVANT_REDIS_STACK_ARGC];
+    const char **argv = NULL;
+    size_t *lens = NULL;
+    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
+        set_err("invalid command arguments");
+        return NULL;
+    }
+    void *reply = pool_exec_argv(pool_id, argc, argv, lens);
+    if (argv != s_argv) { free(argv); free(lens); }
+    return reply;
+}
+
+typedef struct {
+    int32_t count;
+    void **replies;
+} AvantRedisBatch;
+
+void *avant_redis_pool_pipeline_packed(int64_t pool_id, const uint8_t *pack, int64_t pack_len) {
+    if (!pack || pack_len < 4) {
+        set_err("empty pipeline");
+        return NULL;
+    }
+    int32_t ncmds = 0;
+    memcpy(&ncmds, pack, 4);
+    if (ncmds <= 0) {
+        set_err("empty pipeline");
+        return NULL;
+    }
+    AvantRedisPool *p = NULL;
+    valkeyContext *c = NULL;
+    int from_idle = 0;
+    if (pool_checkout(pool_id, &p, &c, &from_idle) != 0) {
+        return NULL;
+    }
+    if (!c) {
+        pool_checkin(p, NULL);
+        return NULL;
+    }
+    int64_t off = 4;
+    for (int32_t i = 0; i < ncmds; i++) {
+        if (off + 4 > pack_len) {
+            set_err("invalid pipeline batch");
+            valkeyFree(c);
+            pool_checkin(p, NULL);
+            return NULL;
+        }
+        int32_t cmd_len = 0;
+        memcpy(&cmd_len, pack + off, 4);
+        off += 4;
+        if (cmd_len < 4 || off + cmd_len > pack_len) {
+            set_err("invalid pipeline batch");
+            valkeyFree(c);
+            pool_checkin(p, NULL);
+            return NULL;
+        }
+        int argc = 0;
+        const char *s_argv[AVANT_REDIS_STACK_ARGC];
+        size_t s_lens[AVANT_REDIS_STACK_ARGC];
+        const char **argv = NULL;
+        size_t *lens = NULL;
+        if (unpack_argv_buf(pack + off, cmd_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
+            set_err("invalid command arguments");
+            valkeyFree(c);
+            pool_checkin(p, NULL);
+            return NULL;
+        }
+        int rc = valkeyAppendCommandArgv(c, argc, argv, lens);
+        if (argv != s_argv) { free(argv); free(lens); }
+        if (rc != VALKEY_OK) {
+            set_err(c->err ? c->errstr : "pipeline append failed");
+            valkeyFree(c);
+            pool_checkin(p, NULL);
+            return NULL;
+        }
+        off += cmd_len;
+    }
+    AvantRedisBatch *batch = (AvantRedisBatch *)calloc(1, sizeof(AvantRedisBatch));
+    if (!batch) {
+        set_err("out of memory allocating pipeline batch");
+        valkeyFree(c);
+        pool_checkin(p, NULL);
+        return NULL;
+    }
+    batch->replies = (void **)calloc((size_t)ncmds, sizeof(void *));
+    if (!batch->replies) {
+        free(batch);
+        set_err("out of memory allocating pipeline replies");
+        valkeyFree(c);
+        pool_checkin(p, NULL);
+        return NULL;
+    }
+    for (int32_t i = 0; i < ncmds; i++) {
+        void *reply = NULL;
+        int rc = valkeyGetReplyFromReader(c, &reply);
+        if (rc == VALKEY_OK && reply != NULL) {
+            reply = drain_attr_reply_buffered(c, reply);
+        }
+        if (!reply && rc == VALKEY_OK && !c->err) {
+            rc = valkeyGetReply(c, &reply);
+            if (rc == VALKEY_OK) {
+                reply = drain_attr_reply(c, reply);
+                if (!reply) rc = VALKEY_ERR;
+            }
+        }
+        if (rc != VALKEY_OK || !reply) {
+            set_err(c->err ? c->errstr : "pipeline get reply failed");
+            for (int32_t j = 0; j < batch->count; j++) {
+                if (batch->replies[j]) freeReplyObject(batch->replies[j]);
+            }
+            free(batch->replies);
+            free(batch);
+            valkeyFree(c);
+            pool_checkin(p, NULL);
+            return NULL;
+        }
+        batch->replies[batch->count++] = reply;
+    }
+    pool_checkin(p, c);
+    return batch;
+}
+
+int32_t avant_redis_batch_len(void *b) {
+    return b ? ((AvantRedisBatch *)b)->count : 0;
+}
+
+void *avant_redis_batch_get(void *b, int64_t idx) {
+    if (!b) return NULL;
+    AvantRedisBatch *batch = (AvantRedisBatch *)b;
+    if (idx < 0 || idx >= batch->count) return NULL;
+    return batch->replies[idx];
+}
+
+void avant_redis_batch_free(void *b) {
+    if (!b) return;
+    AvantRedisBatch *batch = (AvantRedisBatch *)b;
+    for (int32_t i = 0; i < batch->count; i++) {
+        if (batch->replies[i]) freeReplyObject(batch->replies[i]);
+    }
+    free(batch->replies);
+    free(batch);
 }

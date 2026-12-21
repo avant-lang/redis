@@ -5,6 +5,7 @@ import std.net
 import std.process
 import std.sync
 import std.testing
+import std.time
 
 // Minimal in-process RESP2 server for deterministic end-to-end hiredis testing.
 fn read_line(conn: net.TcpConn, buf: Buf, pos: Array(Int)): String? {
@@ -1704,6 +1705,366 @@ lb.close()
       }
       _ = cp_srv.join()
       t.check((cp_incr_ch.recv() ?? -1) == 0, "ClusterClient rejected pipeline must not transmit earlier INCR")
+      nil
+    })
+
+    t.test("Pool auth, db, RESP3, pipeline, and error paths", () {
+      pa_port_ch = sync.Channel(Int).new(1)
+      pa_cmds_ch = sync.Channel(Array(String)).new(1)
+      pa_srv = spawn {
+        seen: Array(String) = []
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          _ = pa_port_ch.send(listener.port())
+          // Accept up to 3 connections: (1) auth+db+RESP3+pipeline, (2) legacy AUTH+db, (3) dropped pipeline conn
+          for _ci in 0..3 {
+            _ = _ci
+            if conn = listener.accept() {
+              while true {
+                if raw = conn.read(8192) {
+                  if raw.size == 0 {
+                    break
+                  }
+                  s = raw.to_s()
+                  if s.contains("HELLO") {
+                    seen.push("HELLO")
+                    _ = conn.write("%1\r\n$5\r\nproto\r\n:3\r\n")
+                  } else if s.contains("AUTH") {
+                    seen.push("AUTH")
+                    _ = conn.write("+OK\r\n")
+                  } else if s.contains("SELECT") {
+                    seen.push("SELECT")
+                    _ = conn.write("+OK\r\n")
+                  } else if s.contains("DROP_PIPE") {
+                    conn.close()
+                    break
+                  } else if s.contains("PIPE_ERR") {
+                    _ = conn.write("+OK\r\n-ERR boom\r\n")
+                  } else if s.contains("PIPE_OK") {
+                    _ = conn.write("+OK\r\n$3\r\nval\r\n+QUEUED\r\n")
+                  } else if s.contains("PING") {
+                    _ = conn.write("+PONG\r\n")
+                  } else if s.contains("MULTI_ARG") {
+                    _ = conn.write("$4\r\nfour\r\n")
+                  } else {
+                    _ = conn.write("+OK\r\n")
+                  }
+                } else _ {
+                  break
+                }
+              }
+              conn.close()
+            }
+          }
+          listener.close()
+        } else _ {
+          _ = pa_port_ch.send(0)
+        }
+        _ = pa_cmds_ch.send(seen)
+        0
+      }
+      pp = pa_port_ch.recv() ?? 0
+      if pp > 0 {
+        // Invalid db and proto_ver rejected
+        if _ = redis.connect_pool("127.0.0.1", pp, 1000, 2, "", "", -1, 2) {
+          t.check(false, "negative db must fail")
+        } else e {
+          t.check(e.message().contains("invalid"), "pool negative db rejected")
+        }
+        if _ = redis.connect_pool("127.0.0.1", pp, 1000, 2, "", "", 2147483648, 2) {
+          t.check(false, "overflow db must fail")
+        } else e {
+          t.check(e.message().contains("invalid"), "pool overflow db rejected")
+        }
+        if _ = redis.connect_pool("127.0.0.1", pp, 1000, 2, "", "", 0, 4) {
+          t.check(false, "invalid proto_ver must fail")
+        } else e {
+          t.check(e.message().contains("invalid"), "pool invalid proto_ver rejected")
+        }
+
+        // Pool with RESP3 + username/password + db=2 + pipeline
+        if p = redis.connect_pool("127.0.0.1", pp, 1000, 2, "alice", "secret", 2, 3) {
+          defer p.close()
+          t.check((p.ping() ?? "") == "PONG", "pool RESP3+auth+db ping ok")
+          if r4 = p.command(["MULTI_ARG", "a", "b", "c"]) {
+            t.check((r4.as_string() ?? "") == "four", "pool 4-arg packed command ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if reps = p.pipeline([["SET", "PIPE_OK", "1"], ["GET", "k"], ["EXEC"]]) {
+            t.check(reps.size == 3 && (reps[0].as_string() ?? "") == "OK" && (reps[1].as_string() ?? "") == "val" && (reps[2].as_string() ?? "") == "QUEUED", "pool pipeline 3 replies ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if _ = p.pipeline([]) {
+            t.check(false, "empty pool pipeline must fail")
+          } else e {
+            t.check(e.message() == "empty pipeline", "pool empty pipeline rejected")
+          }
+          if _ = p.pipeline([["PING"], []]) {
+            t.check(false, "empty cmd in pool pipeline must fail")
+          } else e {
+            t.check(e.message() == "empty command in pipeline", "pool empty cmd in pipeline rejected")
+          }
+          if _ = p.pipeline([["SET", "PIPE_ERR", "1"], ["GET", "x"]]) {
+            t.check(false, "server error in pool pipeline must fail")
+          } else e {
+            t.check(e.message().contains("boom"), "pool pipeline error reply propagated")
+          }
+          p.close()
+          // Closed pool error paths for fast-path methods & pipeline
+          t.check(switch p.get("k") { case redis.RedisError { true } else { false } }, "closed pool get returns error")
+          t.check(switch p.set("k", "v") { case redis.RedisError { true } else { false } }, "closed pool set returns error")
+          t.check(switch p.del("k") { case redis.RedisError { true } else { false } }, "closed pool del returns error")
+          t.check(switch p.incr("k") { case redis.RedisError { true } else { false } }, "closed pool incr returns error")
+          t.check(switch p.pipeline([["PING"]]) { case redis.RedisError { true } else { false } }, "closed pool pipeline returns error")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Pool with RESP2 + password + db=1
+        if p2 = redis.connect_pool("127.0.0.1", pp, 1000, 1, "", "pw", 1, 2) {
+          defer p2.close()
+          t.check((p2.ping() ?? "") == "PONG", "pool RESP2+AUTH+SELECT ping ok")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Pool pipeline on peer-dropped connection
+        if p3 = redis.connect_pool("127.0.0.1", pp, 1000, 1) {
+          defer p3.close()
+          t.check(switch p3.pipeline([["DROP_PIPE"]]) { case redis.RedisError { true } else { false } }, "pool pipeline on dropped conn returns error")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else {
+        t.check(false, "pool auth server failed to bind")
+      }
+      _ = pa_srv.join()
+      seen = pa_cmds_ch.recv() ?? []
+      has_hello = false
+      has_auth = false
+      has_select = false
+      for s in seen {
+        if s == "HELLO" { has_hello = true }
+        if s == "AUTH" { has_auth = true }
+        if s == "SELECT" { has_select = true }
+      }
+      t.check(has_hello && has_auth && has_select, "pool dial sent HELLO, AUTH, and SELECT")
+      nil
+    })
+
+    t.test("Client Pub/Sub subscribe, psubscribe, next_message, timeout, unsubscribe", () {
+      ps_port_ch = sync.Channel(Int).new(1)
+      ps_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          _ = ps_port_ch.send(listener.port())
+          if conn = listener.accept() {
+            while true {
+              if raw = conn.read(4096) {
+                if raw.size == 0 {
+                  break
+                }
+                s = raw.to_s()
+                if s.contains("PSUBSCRIBE") {
+                  // Send psubscribe ack + an unrelated status frame + a pmessage frame
+                  _ = conn.write("*3\r\n$10\r\npsubscribe\r\n$7\r\nevents*\r\n:1\r\n+IGNORED\r\n*4\r\n$8\r\npmessage\r\n$7\r\nevents*\r\n$8\r\nevents.1\r\n$7\r\npayload\r\n")
+                } else if s.contains("PUNSUBSCRIBE") {
+                  _ = conn.write("*3\r\n$12\r\npunsubscribe\r\n$7\r\nevents*\r\n:0\r\n")
+                } else if s.contains("UNSUBSCRIBE") {
+                  _ = conn.write("*3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:0\r\n")
+                } else if s.contains("SUBSCRIBE") {
+                  // Send subscribe ack + a RESP3 push message with binary NUL payload
+                  _ = conn.write("*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n>3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\na\u{0}b\u{0}c\r\n")
+                } else if s.contains("CLOSEME") {
+                  conn.close()
+                  break
+                }
+              } else _ {
+                break
+              }
+            }
+            conn.close()
+          }
+          listener.close()
+        } else _ {
+          _ = ps_port_ch.send(0)
+        }
+        0
+      }
+      psp = ps_port_ch.recv() ?? 0
+      if psp > 0 {
+        if c = redis.Client.connect("127.0.0.1", psp, 1000) {
+          defer c.close()
+          // Empty channel/pattern validation
+          t.check(switch c.subscribe([]) { case redis.RedisError { true } else { false } }, "subscribe empty rejected")
+          t.check(switch c.psubscribe([]) { case redis.RedisError { true } else { false } }, "psubscribe empty rejected")
+          t.check(switch c.next_message(-1) { case redis.RedisError { true } else { false } }, "next_message negative timeout rejected")
+
+          sub_ok = switch c.subscribe(["news"]) {
+            case e: redis.RedisError {
+              t.check(false, e.message())
+              false
+            }
+            else { true }
+          }
+          if sub_ok {
+            if m = c.next_message(500) {
+              t.check(m.kind == "message" && m.pattern == "" && m.channel == "news" && m.payload.size == 5, "Pub/Sub message received with binary NUL payload")
+            } else e {
+              if err = e {
+                t.check(false, err.message())
+              } else {
+                t.check(false, "expected PubSubMessage, got nil")
+              }
+            }
+            // No more messages -> timeout returns nil
+            if _ = c.next_message(50) {
+              t.check(false, "expected timeout nil, got message")
+            } else e {
+              t.check(e.is_nil(), "next_message timeout returns nil")
+            }
+            t.check(switch c.unsubscribe(["news"]) { case redis.RedisError { false } else { true } }, "unsubscribe ok")
+          }
+
+          psub_ok = switch c.psubscribe(["events*"]) {
+            case e: redis.RedisError {
+              t.check(false, e.message())
+              false
+            }
+            else { true }
+          }
+          if psub_ok {
+            if m = c.next_message(500) {
+              t.check(m.kind == "pmessage" && m.pattern == "events*" && m.channel == "events.1" && m.payload == "payload", "Pub/Sub pmessage received after skipping non-message frame")
+            } else e {
+              if err = e {
+                t.check(false, err.message())
+              } else {
+                t.check(false, "expected pmessage, got nil")
+              }
+            }
+            t.check(switch c.punsubscribe() { case redis.RedisError { false } else { true } }, "punsubscribe default empty ok")
+          }
+
+          // Peer closes connection -> next_message returns RedisError (not nil timeout)
+          _ = c.command(["CLOSEME"])
+          if _ = c.next_message(500) {
+            t.check(false, "expected error on peer-closed pubsub")
+          } else e {
+            t.check(!e.is_nil(), "peer-closed next_message returns RedisError")
+          }
+          // Dropped connection error paths for fast-path methods
+          t.check(switch c.get("k") { case redis.RedisError { true } else { false } }, "dropped client get error")
+          t.check(switch c.del("k") { case redis.RedisError { true } else { false } }, "dropped client del error")
+          t.check(switch c.incr("k") { case redis.RedisError { true } else { false } }, "dropped client incr error")
+
+          // Closed client error paths for fast-path methods & Pub/Sub
+          c.close()
+          t.check(switch c.get("k") { case redis.RedisError { true } else { false } }, "closed client get error")
+          t.check(switch c.del("k") { case redis.RedisError { true } else { false } }, "closed client del error")
+          t.check(switch c.incr("k") { case redis.RedisError { true } else { false } }, "closed client incr error")
+          t.check(switch c.subscribe(["a"]) { case redis.RedisError { true } else { false } }, "closed client subscribe error")
+          t.check(switch c.next_message(10) { case redis.RedisError { true } else { false } }, "closed client next_message error")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else {
+        t.check(false, "pubsub server failed to bind")
+      }
+      _ = ps_srv.join()
+      nil
+    })
+
+    t.test("unclosed Pool is cleaned up by GC finalizer", () {
+      gp_port_ch = sync.Channel(Int).new(1)
+      gp_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          _ = gp_port_ch.send(listener.port())
+          if conn = listener.accept() {
+            if _ = conn.read(256) {
+              _ = conn.write("+PONG\r\n")
+            }
+            conn.close()
+          }
+          listener.close()
+        } else _ {
+          _ = gp_port_ch.send(0)
+        }
+        0
+      }
+      gpp = gp_port_ch.recv() ?? 0
+      if gpp > 0 {
+        if p = redis.connect_pool("127.0.0.1", gpp, 1000, 1) {
+          t.check((p.ping() ?? "") == "PONG", "Pool ping before GC finalize")
+        } else e {
+          t.check(false, e.message())
+        }
+        gc.collect()
+        gc.collect()
+        t.check(true, "unclosed Pool GC finalized cleanly")
+      } else {
+        t.check(false, "gc pool server failed to bind")
+      }
+      _ = gp_srv.join()
+      nil
+    })
+
+    t.test("Pub/Sub next_message(0) clears connect timeout and empty unsubscribe drains all acks", () {
+      p2_port_ch = sync.Channel(Int).new(1)
+      p2_srv = spawn {
+        if listener = net.TcpListener.listen("127.0.0.1", 0) {
+          _ = p2_port_ch.send(listener.port())
+          if conn = listener.accept() {
+            while true {
+              if raw = conn.read(4096) {
+                if raw.size == 0 {
+                  break
+                }
+                s = raw.to_s()
+                if s.contains("UNSUBSCRIBE") {
+                  // 2-channel empty UNSUBSCRIBE emits 2 acks (count 1, then count 0)
+                  _ = conn.write("*3\r\n$11\r\nunsubscribe\r\n$2\r\nc1\r\n:1\r\n*3\r\n$11\r\nunsubscribe\r\n$2\r\nc2\r\n:0\r\n")
+                } else if s.contains("SUBSCRIBE") {
+                  _ = conn.write("*3\r\n$9\r\nsubscribe\r\n$2\r\nc1\r\n:1\r\n*3\r\n$9\r\nsubscribe\r\n$2\r\nc2\r\n:2\r\n")
+                  // Delay 120ms (> 50ms connect timeout) before delivering message
+                  time.sleep_ms(120)
+                  _ = conn.write("*3\r\n$7\r\nmessage\r\n$2\r\nc1\r\n$4\r\nlate\r\n")
+                } else if s.contains("PING") {
+                  _ = conn.write("+PONG\r\n")
+                }
+              } else _ {
+                break
+              }
+            }
+            conn.close()
+          }
+          listener.close()
+        } else _ {
+          _ = p2_port_ch.send(0)
+        }
+        0
+      }
+      p2p = p2_port_ch.recv() ?? 0
+      if p2p > 0 {
+        // Short 50ms connect timeout; next_message(0) must clear SO_RCVTIMEO and receive delayed message
+        if c = redis.Client.connect("127.0.0.1", p2p, 50) {
+          defer c.close()
+          _ = c.subscribe(["c1", "c2"])
+          if m = c.next_message(0) {
+            t.check(m.channel == "c1" && m.payload == "late", "next_message(0) blocks past short connect timeout")
+          } else e {
+            t.check(false, "next_message(0) failed")
+            _ = e
+          }
+          _ = c.unsubscribe()
+          t.check((c.ping() ?? "") == "PONG", "empty unsubscribe drained all 2 acks before PING")
+        } else e {
+          t.check(false, e.message())
+        }
+      } else {
+        t.check(false, "p2 server failed to bind")
+      }
+      _ = p2_srv.join()
       nil
     })
 

@@ -1,0 +1,105 @@
+// Benchmark for avant-redis (Client + Pool) against a live Redis/Valkey server.
+import std.fs
+import std.process
+import redis
+
+fn read_vmhwm_kib: Int {
+  txt = fs.read("/proc/self/status") ?? ""
+  for line in txt.split("\n") {
+    if line.starts_with("VmHWM:") {
+      parts = line.split(" ")
+      for p in parts {
+        t = p.strip()
+        if v = t.to_i() {
+          return v
+        }
+      }
+    }
+  }
+  0
+}
+
+fn main {
+  host = process.env("REDIS_HOST") ?? "127.0.0.1"
+  port = (process.env("REDIS_PORT") ?? "6379").to_i() ?? 6379
+  n_single = (process.env("BENCH_SINGLE") ?? "20000").to_i() ?? 20000
+  n_pipe = (process.env("BENCH_PIPE") ?? "4000").to_i() ?? 4000
+  n_pool = (process.env("BENCH_POOL") ?? "10000").to_i() ?? 10000
+
+  c = redis.connect(host, port, 5000) else e {
+    print("connect failed: ${e.message()}")
+    return
+  }
+  defer c.close()
+
+  // Warmup
+  for _w in 0..500 {
+    _ = _w
+    _ = c.set("bench:k", "value-1234567890")
+    _ = c.get("bench:k")
+  }
+
+  // 1. Single-client SET+GET
+  t0 = now_ms()
+  for _i in 0..n_single {
+    _ = _i
+    _ = c.set("bench:k", "value-1234567890")
+    _ = c.get("bench:k")
+  }
+  dt_sg = (now_ms() - t0).to_f() / 1000.0
+  ops_sg = ((n_single * 2).to_f() / dt_sg).to_i()
+
+  // 2. Single-client INCR
+  _ = c.del("bench:cnt")
+  t1 = now_ms()
+  for _i in 0..n_single {
+    _ = _i
+    _ = c.incr("bench:cnt")
+  }
+  dt_incr = (now_ms() - t1).to_f() / 1000.0
+  ops_incr = (n_single.to_f() / dt_incr).to_i()
+
+  // 3. Single-client Pipeline-16 (8 SET + 8 GET per batch)
+  cmds: Array(Array(String)) = []
+  for j in 0..8 {
+    cmds.push(["SET", "bench:p:${j}", "value-1234567890"])
+    cmds.push(["GET", "bench:p:${j}"])
+  }
+  t2 = now_ms()
+  for _i in 0..n_pipe {
+    _ = _i
+    _ = c.pipeline(cmds)
+  }
+  dt_pipe = (now_ms() - t2).to_f() / 1000.0
+  ops_pipe = ((n_pipe * 16).to_f() / dt_pipe).to_i()
+
+  // 4. 8-thread Pool SET+GET
+  p = redis.connect_pool(host, port, 5000, 8) else e {
+    print("pool failed: ${e.message()}")
+    return
+  }
+  defer p.close()
+  t3 = now_ms()
+  tasks: Array(JoinHandle(Int)) = []
+  for tid in 0..8 {
+    id = tid
+    tasks.push(spawn {
+      key = "bench:pool:${id}"
+      for _i in 0..n_pool {
+        _ = _i
+        _ = p.set(key, "value-1234567890")
+        _ = p.get(key)
+      }
+      n_pool * 2
+    })
+  }
+  total_pool = 0
+  for task in tasks {
+    total_pool += task.join() ?? 0
+  }
+  dt_pool = (now_ms() - t3).to_f() / 1000.0
+  ops_pool = (total_pool.to_f() / dt_pool).to_i()
+
+  rss = read_vmhwm_kib()
+  println("AVANT single_set_get=${ops_sg} single_incr=${ops_incr} pipe16=${ops_pipe} pool8_set_get=${ops_pool} rss_kib=${rss}")
+}
