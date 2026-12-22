@@ -48,3 +48,14 @@ jobs:
           REDIS_HOST: 127.0.0.1
           REDIS_PORT: "6379"
         run: avant run tests/live_redis.av
+
+      - name: Upload coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/lcov.info') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/lcov.info
+          flags: unit
+          fail_ci_if_error: false
+          disable_search: true
