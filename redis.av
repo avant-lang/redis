@@ -21,14 +21,13 @@ lib ValkeyC {
   fun blocking avant_redis_get_reply(ctx: Ptr(Void)): Ptr(Void)?
   fun blocking avant_redis_get_reply_timeout(ctx: Ptr(Void), timeout_ms: Int): Ptr(Void)?
 
-  fun blocking avant_redis_cluster_connect(initial_nodes: String, timeout_ms: Int, username: String, password: String): Ptr(Void)?
-  fun avant_redis_cluster_set_timeout(ctx: Ptr(Void), timeout_ms: Int): Int32
-  fun avant_redis_cluster_free(ctx: Ptr(Void))
-  fun blocking avant_redis_cluster_command_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
-  fun blocking avant_redis_cluster_append_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Int32
-  fun blocking avant_redis_cluster_get_reply(ctx: Ptr(Void)): Ptr(Void)?
-  fun blocking avant_redis_cluster_reset(ctx: Ptr(Void))
-  fun blocking avant_redis_cluster_update_slotmap(ctx: Ptr(Void)): Int32
+  fun blocking avant_redis_cluster_connect(initial_nodes: String, timeout_ms: Int, username: String, password: String): Int
+  fun avant_redis_cluster_is_closed(cluster_id: Int): Int32
+  fun blocking avant_redis_cluster_set_timeout(cluster_id: Int, timeout_ms: Int): Int32
+  fun avant_redis_cluster_close(cluster_id: Int)
+  fun blocking avant_redis_cluster_command_packed(cluster_id: Int, pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
+  fun blocking avant_redis_cluster_pipeline_packed(cluster_id: Int, pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
+  fun blocking avant_redis_cluster_update_slotmap(cluster_id: Int): Int32
 
   fun avant_redis_reply_type(r: Ptr(Void)): Int32
   fun avant_redis_reply_int(r: Ptr(Void)): Int
@@ -742,15 +741,13 @@ pub class Client: Commands {
   }
 }
 
-pub class ClusterClient: Commands {
-  ctx: Ptr(Void)?
+pub const class ClusterClient: Commands {
+  id: Int
 
-  fn initialize(self.ctx) {
-    raw = self.ctx
+  fn initialize(self.id) {
+    cid = self.id
     gc.finalize(self, () {
-      if c = raw {
-        ValkeyC.avant_redis_cluster_free(c)
-      }
+      ValkeyC.avant_redis_cluster_close(cid)
     })
   }
 
@@ -758,100 +755,115 @@ pub class ClusterClient: Commands {
     if has_nul(initial_nodes) || has_nul(username) || has_nul(password) {
       return RedisError { msg: "invalid cluster connection parameter: embedded NUL byte" }
     }
-    if c = ValkeyC.avant_redis_cluster_connect(initial_nodes, timeout_ms, username, password) {
-      return ClusterClient.new(c)
+    cid = ValkeyC.avant_redis_cluster_connect(initial_nodes, timeout_ms, username, password)
+    if cid > 0 {
+      return ClusterClient.new(cid)
     }
     RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 
   pub fn is_closed: Bool {
-    if _ = self.ctx {
-      return false
-    }
-    true
+    ValkeyC.avant_redis_cluster_is_closed(self.id).to_i() != 0
   }
 
   pub fn close {
     gc.unfinalize(self)
-    if c = self.ctx {
-      self.ctx = nil
-      ValkeyC.avant_redis_cluster_free(c)
-    }
+    ValkeyC.avant_redis_cluster_close(self.id)
   }
 
   pub fn set_timeout(timeout_ms: Int): Void | RedisError {
-    if c = self.ctx {
-      if ValkeyC.avant_redis_cluster_set_timeout(c, timeout_ms).to_i() != 0 {
-        return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
-      }
-      return
+    if ValkeyC.avant_redis_cluster_set_timeout(self.id, timeout_ms).to_i() != 0 {
+      return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
     }
-    return RedisError { msg: "cluster connection closed" }
   }
 
   pub fn update_slotmap: Void | RedisError {
-    if c = self.ctx {
-      if ValkeyC.avant_redis_cluster_update_slotmap(c).to_i() != 0 {
-        return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
-      }
-      return
+    if ValkeyC.avant_redis_cluster_update_slotmap(self.id).to_i() != 0 {
+      return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
     }
-    return RedisError { msg: "cluster connection closed" }
   }
 
   pub fn command(args: Array(String)): Reply | RedisError {
-    if c = self.ctx {
-      if args.size == 0 {
-        return RedisError { msg: "empty command" }
-      }
-      packed = pack_args(args)
-      reply_ptr = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Ptr(Void)? {
-        ValkeyC.avant_redis_cluster_command_packed(c, ptr, plen)
-      })
-      if r = reply_ptr {
-        defer ValkeyC.avant_redis_reply_free(r)
-        return decode_reply(r)
-      }
-      return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+    if self.is_closed() {
+      return RedisError { msg: "cluster connection closed" }
     }
-    RedisError { msg: "cluster connection closed" }
+    if args.size == 0 {
+      return RedisError { msg: "empty command" }
+    }
+    packed = pack_args(args)
+    cid = self.id
+    reply_ptr = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Ptr(Void)? {
+      ValkeyC.avant_redis_cluster_command_packed(cid, ptr, plen)
+    })
+    if r = reply_ptr {
+      defer ValkeyC.avant_redis_reply_free(r)
+      return decode_reply(r)
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 
   pub fn pipeline(cmds: Array(Array(String))): Array(Reply) | RedisError {
-    if c = self.ctx {
-      for cmd in cmds {
-        if cmd.size == 0 {
-          return RedisError { msg: "empty command in pipeline" }
-        }
+    if self.is_closed() {
+      return RedisError { msg: "cluster connection closed" }
+    }
+    if cmds.size == 0 {
+      return []
+    }
+    if cmds.size > 2147483647 {
+      return RedisError { msg: "pipeline too large" }
+    }
+    total = 4
+    for cmd in cmds {
+      if cmd.size == 0 {
+        return RedisError { msg: "empty command in pipeline" }
       }
-      defer {
-        if cur = self.ctx {
-          ValkeyC.avant_redis_cluster_reset(cur)
-        }
+      if cmd.size > 2147483647 {
+        return RedisError { msg: "command too large" }
       }
-      for cmd in cmds {
-        packed = pack_args(cmd)
-        rc = ffi.with_buf_bytes(packed, (ptr: Ptr(UInt8), plen: Int): Int32 {
-          ValkeyC.avant_redis_cluster_append_packed(c, ptr, plen)
-        })
-        if rc.to_i() != 0 {
-          return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+      cmd_len = 4
+      for a in cmd {
+        if a.size > 2147483647 {
+          return RedisError { msg: "argument too large" }
         }
+        cmd_len += 4 + a.size
       }
+      if cmd_len > 2147483647 {
+        return RedisError { msg: "command too large" }
+      }
+      total += 4 + cmd_len
+    }
+    batch_buf = Buf.new(total)
+    batch_buf.push_i32_le(cmds.size)
+    for cmd in cmds {
+      cmd_len = 4
+      for a in cmd {
+        cmd_len += 4 + a.size
+      }
+      batch_buf.push_i32_le(cmd_len)
+      batch_buf.push_i32_le(cmd.size)
+      for a in cmd {
+        batch_buf.push_i32_le(a.size)
+        batch_buf.push_str(a)
+      }
+    }
+    cid = self.id
+    batch_ptr = ffi.with_buf_bytes(batch_buf, (ptr: Ptr(UInt8), plen: Int): Ptr(Void)? {
+      ValkeyC.avant_redis_cluster_pipeline_packed(cid, ptr, plen)
+    })
+    if bp = batch_ptr {
+      defer ValkeyC.avant_redis_batch_free(bp)
+      n = ValkeyC.avant_redis_batch_len(bp).to_i()
       out: Array(Reply) = []
-      out.reserve(cmds.size)
-      for i in 0..cmds.size {
-        if r = ValkeyC.avant_redis_cluster_get_reply(c) {
-          defer ValkeyC.avant_redis_reply_free(r)
+      out.reserve(n)
+      for i in 0..n {
+        if r = ValkeyC.avant_redis_batch_get(bp, i) {
           dec = decode_reply(r)?
           out.push(dec)
-        } else {
-          return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
         }
       }
       return out
     }
-    RedisError { msg: "cluster connection closed" }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 }
 

@@ -50,10 +50,17 @@ typedef struct {
 
 typedef struct {
     pthread_mutex_t mu;
+    pthread_mutex_t op_mu;
     valkeyClusterContext *cc;
     int refcount;
     int closed;
+    uint64_t gen;
 } AvantRedisCluster;
+
+#define AVANT_REDIS_MAX_CLUSTERS 64
+static pthread_mutex_t g_clusters_mu = PTHREAD_MUTEX_INITIALIZER;
+static AvantRedisCluster *g_clusters[AVANT_REDIS_MAX_CLUSTERS];
+static uint64_t g_cluster_gen = 1;
 
 static AvantRedisConn *conn_wrap(valkeyContext *c) {
     AvantRedisConn *h = (AvantRedisConn *)calloc(1, sizeof(AvantRedisConn));
@@ -98,36 +105,73 @@ static void conn_release(AvantRedisConn *h) {
     }
 }
 
-static AvantRedisCluster *cluster_wrap(valkeyClusterContext *cc) {
+static int64_t cluster_register(valkeyClusterContext *cc) {
     AvantRedisCluster *h = (AvantRedisCluster *)calloc(1, sizeof(AvantRedisCluster));
     if (!h) {
         valkeyClusterFree(cc);
         set_err("out of memory allocating cluster handle");
-        return NULL;
+        return 0;
     }
     pthread_mutex_init(&h->mu, NULL);
+    pthread_mutex_init(&h->op_mu, NULL);
     h->cc = cc;
     h->refcount = 1;
     h->closed = 0;
-    return h;
+
+    pthread_mutex_lock(&g_clusters_mu);
+    int64_t id = 0;
+    for (int i = 1; i < AVANT_REDIS_MAX_CLUSTERS; i++) {
+        if (!g_clusters[i]) {
+            h->gen = g_cluster_gen;
+            g_cluster_gen = (g_cluster_gen >= ((1ULL << 55) - 1ULL)) ? 1ULL : (g_cluster_gen + 1ULL);
+            g_clusters[i] = h;
+            id = (int64_t)((h->gen << 8) | (uint64_t)i);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_clusters_mu);
+    if (id == 0) {
+        valkeyClusterFree(cc);
+        pthread_mutex_destroy(&h->op_mu);
+        pthread_mutex_destroy(&h->mu);
+        free(h);
+        set_err("too many active redis cluster clients");
+        return 0;
+    }
+    return id;
 }
 
-static valkeyClusterContext *cluster_acquire(AvantRedisCluster *h) {
-    if (!h) return NULL;
+static AvantRedisCluster *cluster_acquire(int64_t cluster_id, valkeyClusterContext **out_cc) {
+    int slot = (int)(cluster_id & 0xff);
+    uint64_t gen = (uint64_t)cluster_id >> 8;
+    if (cluster_id <= 0 || slot <= 0 || slot >= AVANT_REDIS_MAX_CLUSTERS || gen == 0) {
+        set_err("cluster connection closed");
+        return NULL;
+    }
+    pthread_mutex_lock(&g_clusters_mu);
+    AvantRedisCluster *h = g_clusters[slot];
+    if (!h || h->gen != gen) {
+        pthread_mutex_unlock(&g_clusters_mu);
+        set_err("cluster connection closed");
+        return NULL;
+    }
     pthread_mutex_lock(&h->mu);
+    pthread_mutex_unlock(&g_clusters_mu);
     if (h->closed || !h->cc) {
         pthread_mutex_unlock(&h->mu);
         set_err("cluster connection closed");
         return NULL;
     }
     h->refcount += 1;
-    valkeyClusterContext *cc = h->cc;
+    *out_cc = h->cc;
     pthread_mutex_unlock(&h->mu);
-    return cc;
+    pthread_mutex_lock(&h->op_mu);
+    return h;
 }
 
-static void cluster_release(AvantRedisCluster *h) {
+static void cluster_release(AvantRedisCluster *h, int unlock_op) {
     if (!h) return;
+    if (unlock_op) pthread_mutex_unlock(&h->op_mu);
     pthread_mutex_lock(&h->mu);
     h->refcount -= 1;
     int destroy = (h->refcount == 0);
@@ -136,6 +180,7 @@ static void cluster_release(AvantRedisCluster *h) {
     pthread_mutex_unlock(&h->mu);
     if (destroy) {
         if (cc) valkeyClusterFree(cc);
+        pthread_mutex_destroy(&h->op_mu);
         pthread_mutex_destroy(&h->mu);
         free(h);
     }
@@ -507,12 +552,12 @@ void *avant_redis_get_reply_timeout(void *ctx, int64_t timeout_ms) {
     return rc == VALKEY_OK ? reply : NULL;
 }
 
-/* ---- Cluster Client ---- */
+/* ---- Cluster Client (thread-safe const class ClusterClient handle) ---- */
 
-void *avant_redis_cluster_connect(const char *initial_nodes, int64_t timeout_ms, const char *username, const char *password) {
+int64_t avant_redis_cluster_connect(const char *initial_nodes, int64_t timeout_ms, const char *username, const char *password) {
     if (timeout_ms < 0) {
         set_err("invalid timeout");
-        return NULL;
+        return 0;
     }
     valkeyClusterOptions opts;
     memset(&opts, 0, sizeof(opts));
@@ -529,120 +574,90 @@ void *avant_redis_cluster_connect(const char *initial_nodes, int64_t timeout_ms,
     valkeyClusterContext *cc = valkeyClusterConnectWithOptions(&opts);
     if (!cc) {
         set_err("out of memory allocating valkey cluster context");
-        return NULL;
+        return 0;
     }
     if (cc->err) {
         set_err(cc->errstr);
         valkeyClusterFree(cc);
-        return NULL;
+        return 0;
     }
     g_last_err[0] = '\0';
-    return cluster_wrap(cc);
+    return cluster_register(cc);
 }
 
-int32_t avant_redis_cluster_set_timeout(void *ctx, int64_t timeout_ms) {
-    if (!ctx) {
-        set_err("cluster connection closed");
-        return -1;
+int32_t avant_redis_cluster_is_closed(int64_t cluster_id) {
+    int slot = (int)(cluster_id & 0xff);
+    uint64_t gen = (uint64_t)cluster_id >> 8;
+    if (cluster_id <= 0 || slot <= 0 || slot >= AVANT_REDIS_MAX_CLUSTERS || gen == 0) {
+        return 1;
     }
+    pthread_mutex_lock(&g_clusters_mu);
+    AvantRedisCluster *h = g_clusters[slot];
+    int closed = (!h || h->gen != gen || h->closed);
+    pthread_mutex_unlock(&g_clusters_mu);
+    return closed ? 1 : 0;
+}
+
+int32_t avant_redis_cluster_set_timeout(int64_t cluster_id, int64_t timeout_ms) {
     if (timeout_ms < 0) {
         set_err("invalid timeout");
         return -1;
     }
-    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
-    valkeyClusterContext *cc = cluster_acquire(h);
-    if (!cc) return -1;
+    valkeyClusterContext *cc = NULL;
+    AvantRedisCluster *h = cluster_acquire(cluster_id, &cc);
+    if (!h) return -1;
     int rc = valkeyClusterSetOptionTimeout(cc, ms_to_tv(timeout_ms));
     if (rc != VALKEY_OK) set_err(cc->errstr);
-    cluster_release(h);
+    cluster_release(h, 1);
     return (int32_t)rc;
 }
 
-void avant_redis_cluster_free(void *ctx) {
-    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
-    if (!h) return;
-    pthread_mutex_lock(&h->mu);
-    if (h->closed) {
-        pthread_mutex_unlock(&h->mu);
+void avant_redis_cluster_close(int64_t cluster_id) {
+    int slot = (int)(cluster_id & 0xff);
+    uint64_t gen = (uint64_t)cluster_id >> 8;
+    if (cluster_id <= 0 || slot <= 0 || slot >= AVANT_REDIS_MAX_CLUSTERS || gen == 0) return;
+    pthread_mutex_lock(&g_clusters_mu);
+    AvantRedisCluster *h = g_clusters[slot];
+    if (!h || h->gen != gen) {
+        pthread_mutex_unlock(&g_clusters_mu);
         return;
     }
+    g_clusters[slot] = NULL;
+    pthread_mutex_lock(&h->mu);
     h->closed = 1;
     pthread_mutex_unlock(&h->mu);
-    cluster_release(h);
+    pthread_mutex_unlock(&g_clusters_mu);
+    cluster_release(h, 0);
 }
 
-void *avant_redis_cluster_command_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
-    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
-    valkeyClusterContext *cc = cluster_acquire(h);
-    if (!cc) return NULL;
+void *avant_redis_cluster_command_packed(int64_t cluster_id, const uint8_t *pack, int64_t pack_len) {
+    valkeyClusterContext *cc = NULL;
+    AvantRedisCluster *h = cluster_acquire(cluster_id, &cc);
+    if (!h) return NULL;
     int argc = 0;
     const char *s_argv[AVANT_REDIS_STACK_ARGC];
     size_t s_lens[AVANT_REDIS_STACK_ARGC];
     const char **argv = NULL;
     size_t *lens = NULL;
     if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
-        cluster_release(h);
+        cluster_release(h, 1);
         set_err("invalid command arguments");
         return NULL;
     }
     void *reply = valkeyClusterCommandArgv(cc, argc, argv, lens);
     if (argv != s_argv) { free(argv); free(lens); }
     if (!reply) set_err(cc->err ? cc->errstr : "cluster command failed");
-    cluster_release(h);
+    cluster_release(h, 1);
     return reply;
 }
 
-int32_t avant_redis_cluster_append_packed(void *ctx, const uint8_t *pack, int64_t pack_len) {
-    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
-    valkeyClusterContext *cc = cluster_acquire(h);
-    if (!cc) return -1;
-    int argc = 0;
-    const char *s_argv[AVANT_REDIS_STACK_ARGC];
-    size_t s_lens[AVANT_REDIS_STACK_ARGC];
-    const char **argv = NULL;
-    size_t *lens = NULL;
-    if (unpack_argv_buf(pack, pack_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
-        cluster_release(h);
-        set_err("invalid command arguments");
-        return -1;
-    }
-    int rc = valkeyClusterAppendCommandArgv(cc, argc, argv, lens);
-    if (argv != s_argv) { free(argv); free(lens); }
-    if (rc != VALKEY_OK) set_err(cc->err ? cc->errstr : "cluster append command failed");
-    cluster_release(h);
-    return (int32_t)rc;
-}
-
-void *avant_redis_cluster_get_reply(void *ctx) {
-    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
-    valkeyClusterContext *cc = cluster_acquire(h);
-    if (!cc) return NULL;
-    void *reply = NULL;
-    int rc = valkeyClusterGetReply(cc, &reply);
-    if (rc != VALKEY_OK) set_err(cc->err ? cc->errstr : "cluster get reply failed");
-    cluster_release(h);
-    return rc == VALKEY_OK ? reply : NULL;
-}
-
-void avant_redis_cluster_reset(void *ctx) {
-    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
-    valkeyClusterContext *cc = cluster_acquire(h);
-    if (!cc) return;
-    valkeyClusterReset(cc);
-    cluster_release(h);
-}
-
-int32_t avant_redis_cluster_update_slotmap(void *ctx) {
-    if (!ctx) {
-        set_err("cluster connection closed");
-        return -1;
-    }
-    AvantRedisCluster *h = (AvantRedisCluster *)ctx;
-    valkeyClusterContext *cc = cluster_acquire(h);
-    if (!cc) return -1;
+int32_t avant_redis_cluster_update_slotmap(int64_t cluster_id) {
+    valkeyClusterContext *cc = NULL;
+    AvantRedisCluster *h = cluster_acquire(cluster_id, &cc);
+    if (!h) return -1;
     int rc = valkeyClusterUpdateSlotmap(cc);
     if (rc != VALKEY_OK) set_err(cc->err ? cc->errstr : "cluster update_slotmap failed");
-    cluster_release(h);
+    cluster_release(h, 1);
     return (int32_t)rc;
 }
 
@@ -1184,6 +1199,96 @@ void *avant_redis_batch_get(void *b, int64_t idx) {
     AvantRedisBatch *batch = (AvantRedisBatch *)b;
     if (idx < 0 || idx >= batch->count) return NULL;
     return batch->replies[idx];
+}
+
+void *avant_redis_cluster_pipeline_packed(int64_t cluster_id, const uint8_t *pack, int64_t pack_len) {
+    if (!pack || pack_len < 4) {
+        set_err("empty pipeline");
+        return NULL;
+    }
+    int32_t ncmds = 0;
+    memcpy(&ncmds, pack, 4);
+    if (ncmds <= 0) {
+        set_err("empty pipeline");
+        return NULL;
+    }
+    valkeyClusterContext *cc = NULL;
+    AvantRedisCluster *h = cluster_acquire(cluster_id, &cc);
+    if (!h) return NULL;
+
+    int64_t off = 4;
+    for (int32_t i = 0; i < ncmds; i++) {
+        if (off + 4 > pack_len) {
+            set_err("invalid pipeline batch");
+            valkeyClusterReset(cc);
+            cluster_release(h, 1);
+            return NULL;
+        }
+        int32_t cmd_len = 0;
+        memcpy(&cmd_len, pack + off, 4);
+        off += 4;
+        if (cmd_len < 4 || off + cmd_len > pack_len) {
+            set_err("invalid pipeline batch");
+            valkeyClusterReset(cc);
+            cluster_release(h, 1);
+            return NULL;
+        }
+        int argc = 0;
+        const char *s_argv[AVANT_REDIS_STACK_ARGC];
+        size_t s_lens[AVANT_REDIS_STACK_ARGC];
+        const char **argv = NULL;
+        size_t *lens = NULL;
+        if (unpack_argv_buf(pack + off, cmd_len, &argc, s_argv, s_lens, &argv, &lens) != 0) {
+            set_err("invalid command arguments");
+            valkeyClusterReset(cc);
+            cluster_release(h, 1);
+            return NULL;
+        }
+        int rc = valkeyClusterAppendCommandArgv(cc, argc, argv, lens);
+        if (argv != s_argv) { free(argv); free(lens); }
+        if (rc != VALKEY_OK) {
+            set_err(cc->err ? cc->errstr : "cluster append command failed");
+            valkeyClusterReset(cc);
+            cluster_release(h, 1);
+            return NULL;
+        }
+        off += cmd_len;
+    }
+
+    AvantRedisBatch *batch = (AvantRedisBatch *)calloc(1, sizeof(AvantRedisBatch));
+    if (!batch) {
+        set_err("out of memory allocating pipeline batch");
+        valkeyClusterReset(cc);
+        cluster_release(h, 1);
+        return NULL;
+    }
+    batch->replies = (void **)calloc((size_t)ncmds, sizeof(void *));
+    if (!batch->replies) {
+        free(batch);
+        set_err("out of memory allocating pipeline replies");
+        valkeyClusterReset(cc);
+        cluster_release(h, 1);
+        return NULL;
+    }
+    for (int32_t i = 0; i < ncmds; i++) {
+        void *reply = NULL;
+        int rc = valkeyClusterGetReply(cc, &reply);
+        if (rc != VALKEY_OK || !reply) {
+            set_err(cc->err ? cc->errstr : "cluster get reply failed");
+            for (int32_t j = 0; j < batch->count; j++) {
+                if (batch->replies[j]) freeReplyObject(batch->replies[j]);
+            }
+            free(batch->replies);
+            free(batch);
+            valkeyClusterReset(cc);
+            cluster_release(h, 1);
+            return NULL;
+        }
+        batch->replies[batch->count++] = reply;
+    }
+    valkeyClusterReset(cc);
+    cluster_release(h, 1);
+    return batch;
 }
 
 void avant_redis_batch_free(void *b) {

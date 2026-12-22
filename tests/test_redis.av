@@ -784,6 +784,16 @@ lb.close()
             t.check(false, e.message())
           }
 
+          // Share const class ClusterClient across concurrent spawn tasks (commands + atomic pipeline)
+          cw1 = spawn { cc.get("bar") else _ { "" } }
+          cw2 = spawn { cc.get("foo") else _ { "" } }
+          cw3 = spawn {
+            if reps = cc.pipeline([["GET", "bar"], ["GET", "foo"]]) { reps.size } else _ { 0 }
+          }
+          t.check((cw1.join() ?? "") == "A:p1", "concurrent const ClusterClient get on A from spawn")
+          t.check((cw2.join() ?? "") == "B:val_b", "concurrent const ClusterClient get on B from spawn")
+          t.check((cw3.join() ?? 0) == 2, "concurrent const ClusterClient atomic pipeline from spawn")
+
           // Cluster error paths
           empty_cmd: Array(String) = []
           if _ = cc.command(empty_cmd) {
@@ -835,6 +845,17 @@ lb.close()
             t.check(false, "cluster pipe closed")
           } else e {
             t.check(e.message() == "cluster connection closed", "cluster pipe closed msg")
+          }
+          empty_pipe: Array(Array(String)) = []
+          if _ = cc.pipeline(empty_pipe) {
+            t.check(false, "cluster empty pipe closed")
+          } else e {
+            t.check(e.message() == "cluster connection closed", "cluster empty pipe closed msg")
+          }
+          if _ = cc.command(empty_cmd) {
+            t.check(false, "cluster empty cmd closed")
+          } else e {
+            t.check(e.message() == "cluster connection closed", "cluster empty cmd closed msg")
           }
         } else e {
           t.check(false, e.message())
