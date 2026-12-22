@@ -212,6 +212,8 @@ Measured against local Docker `redis:7-alpine` (`--save "" --appendonly no`) wit
 | 8-thread Pool `SET+GET` (ops/s) | 37,866 | 37,620 | **0.99×** |
 | Peak RSS (`VmHWM`) | 2.3 MiB | 6.1 MiB | 2.6× |
 
+Binary `Bytes` commands (`get_bytes`, `set_bytes`, `set_px_bytes`, `set_px_nx_bytes`) run on the same zero-copy C FFI path without `Bytes <-> String` copies; paired with `alumna-redis` and Alumna's `:msgpack` + adaptive LZ4 (`compress_above: 256`) cache format, they reduce Redis dataset RAM by **76.2% (4.20×)** and improve 50-record `:find` cache hit throughput by **+26.7%** over JSON.
+
 Reproduce locally against any running Redis/Valkey instance:
 
 ```sh
