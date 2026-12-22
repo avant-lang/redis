@@ -13,6 +13,8 @@ lib ValkeyC {
   fun blocking avant_redis_command1(ctx: Ptr(Void), a0: String, l0: Int): Ptr(Void)?
   fun blocking avant_redis_command2(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int): Ptr(Void)?
   fun blocking avant_redis_command3(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int, a2: String, l2: Int): Ptr(Void)?
+  fun blocking avant_redis_set_bytes(ctx: Ptr(Void), key: String, klen: Int, val: Bytes, vlen: Int): Ptr(Void)?
+  fun blocking avant_redis_set_px_bytes(ctx: Ptr(Void), key: String, klen: Int, val: Bytes, vlen: Int, px_ms: Int, nx: Int32): Ptr(Void)?
   fun avant_redis_append2(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int): Int32
   fun avant_redis_append3(ctx: Ptr(Void), a0: String, l0: Int, a1: String, l1: Int, a2: String, l2: Int): Int32
   fun blocking avant_redis_command_packed(ctx: Ptr(Void), pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
@@ -26,6 +28,9 @@ lib ValkeyC {
   fun blocking avant_redis_cluster_set_timeout(cluster_id: Int, timeout_ms: Int): Int32
   fun avant_redis_cluster_close(cluster_id: Int)
   fun blocking avant_redis_cluster_command_packed(cluster_id: Int, pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
+  fun blocking avant_redis_cluster_get(cluster_id: Int, key: String, klen: Int): Ptr(Void)?
+  fun blocking avant_redis_cluster_set_bytes(cluster_id: Int, key: String, klen: Int, val: Bytes, vlen: Int): Ptr(Void)?
+  fun blocking avant_redis_cluster_set_px_bytes(cluster_id: Int, key: String, klen: Int, val: Bytes, vlen: Int, px_ms: Int, nx: Int32): Ptr(Void)?
   fun blocking avant_redis_cluster_pipeline_packed(cluster_id: Int, pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
   fun blocking avant_redis_cluster_update_slotmap(cluster_id: Int): Int32
 
@@ -43,6 +48,8 @@ lib ValkeyC {
   fun blocking avant_redis_pool_command1(pool_id: Int, a0: String, l0: Int): Ptr(Void)?
   fun blocking avant_redis_pool_command2(pool_id: Int, a0: String, l0: Int, a1: String, l1: Int): Ptr(Void)?
   fun blocking avant_redis_pool_command3(pool_id: Int, a0: String, l0: Int, a1: String, l1: Int, a2: String, l2: Int): Ptr(Void)?
+  fun blocking avant_redis_pool_set_bytes(pool_id: Int, key: String, klen: Int, val: Bytes, vlen: Int): Ptr(Void)?
+  fun blocking avant_redis_pool_set_px_bytes(pool_id: Int, key: String, klen: Int, val: Bytes, vlen: Int, px_ms: Int, nx: Int32): Ptr(Void)?
   fun blocking avant_redis_pool_command_packed(pool_id: Int, pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
   fun blocking avant_redis_pool_pipeline_packed(pool_id: Int, pack: Ptr(UInt8), pack_len: Int): Ptr(Void)?
   fun avant_redis_batch_len(b: Ptr(Void)): Int32
@@ -153,6 +160,36 @@ pub enum Reply {
       else { nil }
     }
   }
+}
+
+fn decode_bytes_reply(r: Ptr(Void)): Bytes? | RedisError {
+  t = ValkeyC.avant_redis_reply_type(r).to_i()
+  if t == reply_string || t == reply_status || t == reply_bignum || t == reply_verb {
+    n = ValkeyC.avant_redis_reply_len(r)
+    if n <= 0 {
+      return "".bytes
+    }
+    return Bytes.from_c(ValkeyC.avant_redis_reply_str(r), n)
+  }
+  if t == reply_nil {
+    return nil
+  }
+  if t == 6 {
+    n = ValkeyC.avant_redis_reply_len(r)
+    msg = if n > 0 { String.from_c(ValkeyC.avant_redis_reply_str(r), n) } else { "redis error" }
+    return RedisError { msg: msg }
+  }
+  nil
+}
+
+fn check_set_ok_reply(r: Ptr(Void)): Bool | RedisError {
+  t = ValkeyC.avant_redis_reply_type(r).to_i()
+  if t == 6 {
+    n = ValkeyC.avant_redis_reply_len(r)
+    msg = if n > 0 { String.from_c(ValkeyC.avant_redis_reply_str(r), n) } else { "redis error" }
+    return RedisError { msg: msg }
+  }
+  t != reply_nil
 }
 
 fn pack_args(args: Array(String)): Buf {
@@ -608,6 +645,58 @@ pub class Client: Commands {
     self.command(["HELLO", "${proto_ver}"])
   }
 
+  pub fn get_bytes(key: String): Bytes? | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if r = ValkeyC.avant_redis_command2(c, "GET", 3, key, key.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      return decode_bytes_reply(r)
+    }
+    msg = String.from_c(ValkeyC.avant_redis_last_err())
+    self.close()
+    RedisError { msg: msg }
+  }
+
+  pub fn set_bytes(key: String, value: Bytes): Void | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if r = ValkeyC.avant_redis_set_bytes(c, key, key.size, value, value.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      _ = check_set_ok_reply(r)?
+      return
+    }
+    msg = String.from_c(ValkeyC.avant_redis_last_err())
+    self.close()
+    RedisError { msg: msg }
+  }
+
+  pub fn set_px_bytes(key: String, ms: Int, value: Bytes): Void | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if ms <= 0 {
+      return RedisError { msg: "invalid ttl" }
+    }
+    if r = ValkeyC.avant_redis_set_px_bytes(c, key, key.size, value, value.size, ms, 0.to_i32()) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      _ = check_set_ok_reply(r)?
+      return
+    }
+    msg = String.from_c(ValkeyC.avant_redis_last_err())
+    self.close()
+    RedisError { msg: msg }
+  }
+
+  pub fn set_px_nx_bytes(key: String, ms: Int, value: Bytes): Bool | RedisError {
+    c = self.ctx ?? return RedisError { msg: "connection closed" }
+    if ms <= 0 {
+      return RedisError { msg: "invalid ttl" }
+    }
+    if r = ValkeyC.avant_redis_set_px_bytes(c, key, key.size, value, value.size, ms, 1.to_i32()) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      return check_set_ok_reply(r)
+    }
+    msg = String.from_c(ValkeyC.avant_redis_last_err())
+    self.close()
+    RedisError { msg: msg }
+  }
+
   fn send_pubsub_cmd(verb: String, targets: Array(String)): Void | RedisError {
     c = self.ctx ?? return RedisError { msg: "connection closed" }
     args: Array(String) = [verb]
@@ -781,6 +870,58 @@ pub const class ClusterClient: Commands {
     if ValkeyC.avant_redis_cluster_update_slotmap(self.id).to_i() != 0 {
       return RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
     }
+  }
+
+  pub fn get_bytes(key: String): Bytes? | RedisError {
+    if self.is_closed() {
+      return RedisError { msg: "cluster connection closed" }
+    }
+    if r = ValkeyC.avant_redis_cluster_get(self.id, key, key.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      return decode_bytes_reply(r)
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn set_bytes(key: String, value: Bytes): Void | RedisError {
+    if self.is_closed() {
+      return RedisError { msg: "cluster connection closed" }
+    }
+    if r = ValkeyC.avant_redis_cluster_set_bytes(self.id, key, key.size, value, value.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      _ = check_set_ok_reply(r)?
+      return
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn set_px_bytes(key: String, ms: Int, value: Bytes): Void | RedisError {
+    if self.is_closed() {
+      return RedisError { msg: "cluster connection closed" }
+    }
+    if ms <= 0 {
+      return RedisError { msg: "invalid ttl" }
+    }
+    if r = ValkeyC.avant_redis_cluster_set_px_bytes(self.id, key, key.size, value, value.size, ms, 0.to_i32()) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      _ = check_set_ok_reply(r)?
+      return
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn set_px_nx_bytes(key: String, ms: Int, value: Bytes): Bool | RedisError {
+    if self.is_closed() {
+      return RedisError { msg: "cluster connection closed" }
+    }
+    if ms <= 0 {
+      return RedisError { msg: "invalid ttl" }
+    }
+    if r = ValkeyC.avant_redis_cluster_set_px_bytes(self.id, key, key.size, value, value.size, ms, 1.to_i32()) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      return check_set_ok_reply(r)
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 
   pub fn command(args: Array(String)): Reply | RedisError {
@@ -1010,11 +1151,51 @@ pub const class Pool: Commands {
     RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }
 
+  pub fn get_bytes(key: String): Bytes? | RedisError {
+    if r = ValkeyC.avant_redis_pool_command2(self.id, "GET", 3, key, key.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      return decode_bytes_reply(r)
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
   pub fn set(key: String, value: String): Void | RedisError {
     if r = ValkeyC.avant_redis_pool_command3(self.id, "SET", 3, key, key.size, value, value.size) {
       defer ValkeyC.avant_redis_reply_free(r)
       _ = decode_reply(r)?
       return
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn set_bytes(key: String, value: Bytes): Void | RedisError {
+    if r = ValkeyC.avant_redis_pool_set_bytes(self.id, key, key.size, value, value.size) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      _ = check_set_ok_reply(r)?
+      return
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn set_px_bytes(key: String, ms: Int, value: Bytes): Void | RedisError {
+    if ms <= 0 {
+      return RedisError { msg: "invalid ttl" }
+    }
+    if r = ValkeyC.avant_redis_pool_set_px_bytes(self.id, key, key.size, value, value.size, ms, 0.to_i32()) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      _ = check_set_ok_reply(r)?
+      return
+    }
+    RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
+  }
+
+  pub fn set_px_nx_bytes(key: String, ms: Int, value: Bytes): Bool | RedisError {
+    if ms <= 0 {
+      return RedisError { msg: "invalid ttl" }
+    }
+    if r = ValkeyC.avant_redis_pool_set_px_bytes(self.id, key, key.size, value, value.size, ms, 1.to_i32()) {
+      defer ValkeyC.avant_redis_reply_free(r)
+      return check_set_ok_reply(r)
     }
     RedisError { msg: String.from_c(ValkeyC.avant_redis_last_err()) }
   }

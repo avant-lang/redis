@@ -391,6 +391,33 @@ void *avant_redis_command3(void *ctx, const char *a0, int64_t l0, const char *a1
     return reply;
 }
 
+void *avant_redis_set_bytes(void *ctx, const char *key, int64_t klen, const uint8_t *val, int64_t vlen) {
+    if (klen < 0 || vlen < 0 || (klen > 0 && !key) || (vlen > 0 && !val)) {
+        set_err("invalid argument");
+        return NULL;
+    }
+    return avant_redis_command3(ctx, "SET", 3, key ? key : "", klen, val ? (const char *)val : "", vlen);
+}
+
+void *avant_redis_set_px_bytes(void *ctx, const char *key, int64_t klen, const uint8_t *val, int64_t vlen, int64_t px_ms, int32_t nx) {
+    if (klen < 0 || vlen < 0 || px_ms <= 0 || (klen > 0 && !key) || (vlen > 0 && !val)) {
+        set_err("invalid set_px_bytes arguments");
+        return NULL;
+    }
+    AvantRedisConn *h = (AvantRedisConn *)ctx;
+    valkeyContext *c = conn_acquire(h);
+    if (!c) return NULL;
+    char pxbuf[32];
+    int pxlen = snprintf(pxbuf, sizeof(pxbuf), "%lld", (long long)px_ms);
+    const char *argv[6] = { "SET", key ? key : "", val ? (const char *)val : "", "PX", pxbuf, "NX" };
+    size_t lens[6] = { 3, (size_t)klen, (size_t)vlen, 2, (size_t)pxlen, 2 };
+    int argc = nx ? 6 : 5;
+    void *reply = drain_attr_reply(c, valkeyCommandArgv(c, argc, argv, lens));
+    if (!reply) set_err(c->err ? c->errstr : "command failed");
+    conn_release(h);
+    return reply;
+}
+
 int32_t avant_redis_append2(void *ctx, const char *a0, int64_t l0, const char *a1, int64_t l1) {
     AvantRedisConn *h = (AvantRedisConn *)ctx;
     valkeyContext *c = conn_acquire(h);
@@ -1064,6 +1091,80 @@ void *avant_redis_pool_command3(int64_t pool_id, const char *a0, int64_t l0, con
     const char *argv[3] = {a0, a1, a2};
     size_t lens[3] = {(size_t)l0, (size_t)l1, (size_t)l2};
     return pool_exec_argv(pool_id, 3, argv, lens);
+}
+
+void *avant_redis_pool_set_bytes(int64_t pool_id, const char *key, int64_t klen, const uint8_t *val, int64_t vlen) {
+    if (klen < 0 || vlen < 0 || (klen > 0 && !key) || (vlen > 0 && !val)) {
+        set_err("invalid argument");
+        return NULL;
+    }
+    const char *argv[3] = {"SET", key ? key : "", val ? (const char *)val : ""};
+    size_t lens[3] = {3, (size_t)klen, (size_t)vlen};
+    return pool_exec_argv(pool_id, 3, argv, lens);
+}
+
+void *avant_redis_pool_set_px_bytes(int64_t pool_id, const char *key, int64_t klen, const uint8_t *val, int64_t vlen,
+                                    int64_t px_ms, int32_t nx) {
+    if (klen < 0 || vlen < 0 || px_ms <= 0 || (klen > 0 && !key) || (vlen > 0 && !val)) {
+        set_err("invalid set_px_bytes arguments");
+        return NULL;
+    }
+    char pxbuf[32];
+    int pxlen = snprintf(pxbuf, sizeof(pxbuf), "%lld", (long long)px_ms);
+    const char *argv[6] = {"SET", key ? key : "", val ? (const char *)val : "", "PX", pxbuf, "NX"};
+    size_t lens[6] = {3, (size_t)klen, (size_t)vlen, 2, (size_t)pxlen, 2};
+    return pool_exec_argv(pool_id, nx ? 6 : 5, argv, lens);
+}
+
+void *avant_redis_cluster_get(int64_t cluster_id, const char *key, int64_t klen) {
+    if (klen < 0 || (klen > 0 && !key)) {
+        set_err("invalid argument");
+        return NULL;
+    }
+    valkeyClusterContext *cc = NULL;
+    AvantRedisCluster *h = cluster_acquire(cluster_id, &cc);
+    if (!h) return NULL;
+    const char *argv[2] = {"GET", key ? key : ""};
+    size_t lens[2] = {3, (size_t)klen};
+    void *reply = valkeyClusterCommandArgv(cc, 2, argv, lens);
+    if (!reply) set_err(cc->err ? cc->errstr : "cluster command failed");
+    cluster_release(h, 1);
+    return reply;
+}
+
+void *avant_redis_cluster_set_bytes(int64_t cluster_id, const char *key, int64_t klen, const uint8_t *val, int64_t vlen) {
+    if (klen < 0 || vlen < 0 || (klen > 0 && !key) || (vlen > 0 && !val)) {
+        set_err("invalid argument");
+        return NULL;
+    }
+    valkeyClusterContext *cc = NULL;
+    AvantRedisCluster *h = cluster_acquire(cluster_id, &cc);
+    if (!h) return NULL;
+    const char *argv[3] = {"SET", key ? key : "", val ? (const char *)val : ""};
+    size_t lens[3] = {3, (size_t)klen, (size_t)vlen};
+    void *reply = valkeyClusterCommandArgv(cc, 3, argv, lens);
+    if (!reply) set_err(cc->err ? cc->errstr : "cluster command failed");
+    cluster_release(h, 1);
+    return reply;
+}
+
+void *avant_redis_cluster_set_px_bytes(int64_t cluster_id, const char *key, int64_t klen, const uint8_t *val, int64_t vlen,
+                                       int64_t px_ms, int32_t nx) {
+    if (klen < 0 || vlen < 0 || px_ms <= 0 || (klen > 0 && !key) || (vlen > 0 && !val)) {
+        set_err("invalid set_px_bytes arguments");
+        return NULL;
+    }
+    valkeyClusterContext *cc = NULL;
+    AvantRedisCluster *h = cluster_acquire(cluster_id, &cc);
+    if (!h) return NULL;
+    char pxbuf[32];
+    int pxlen = snprintf(pxbuf, sizeof(pxbuf), "%lld", (long long)px_ms);
+    const char *argv[6] = {"SET", key ? key : "", val ? (const char *)val : "", "PX", pxbuf, "NX"};
+    size_t lens[6] = {3, (size_t)klen, (size_t)vlen, 2, (size_t)pxlen, 2};
+    void *reply = valkeyClusterCommandArgv(cc, nx ? 6 : 5, argv, lens);
+    if (!reply) set_err(cc->err ? cc->errstr : "cluster command failed");
+    cluster_release(h, 1);
+    return reply;
 }
 
 void *avant_redis_pool_command_packed(int64_t pool_id, const uint8_t *pack, int64_t pack_len) {

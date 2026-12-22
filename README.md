@@ -122,7 +122,7 @@ slot = redis.slot_for_key("{user:42}:name")
 | Category | Methods |
 | --- | --- |
 | Connection | `ping()`, `auth(password)`, `select(db)` |
-| Strings & Counters | `get(key)`, `set(key, value)`, `set_ex(key, seconds, value)`, `set_ex_nx(key, seconds, value)`, `incr(key)`, `decr(key)` |
+| Strings & Counters | `get(key)`, `get_bytes(key)`, `set(key, value)`, `set_bytes(key, value)`, `set_ex(key, seconds, value)`, `set_ex_nx(key, seconds, value)`, `set_px_bytes(key, ms, value)`, `set_px_nx_bytes(key, ms, value)`, `incr(key)`, `decr(key)` |
 | Keys & TTL | `del(key)`, `exists(key)`, `expire(key, seconds)`, `ttl(key)`, `pttl(key)` |
 | Hashes | `hset(key, field, value)`, `hget(key, field)`, `hgetall(key)`, `hdel(key, field)` |
 | Lists | `lpush(key, value)`, `rpush(key, value)`, `lpop(key)`, `rpop(key)`, `lrange(key, start, stop)` |
