@@ -373,6 +373,30 @@ fn main {
         t.check(is_ok(c.set_ex("k2", 30, "v2")), "set_ex")
         t.check((c.set_ex_nx("nx_key", 10, "v1") ?? false) == true, "set_ex_nx fresh")
         t.check((c.set_ex_nx("nx_key", 10, "v2") ?? true) == false, "set_ex_nx exists")
+        c_raw = Buf.new(4)
+        c_raw.push_byte(0)
+        c_raw.push_byte(255)
+        c_raw.push_byte(1)
+        c_raw.push_byte(42)
+        c_bin = c_raw.to_bytes()
+        t.check(is_ok(c.set_bytes("cbin", c_bin)), "client set_bytes")
+        cgb = c.get_bytes("cbin") else e { panic(e.message()) }
+        if cgot = cgb {
+          t.check(cgot.size == 4 && cgot[0] == 0 && cgot[1] == 255 && cgot[3] == 42, "client get_bytes roundtrip")
+        } else {
+          t.check(false, "client get_bytes unexpectedly nil")
+        }
+        t.check(is_ok(c.set_bytes("cbin_empty", "".bytes)), "client set_bytes empty")
+        cgbe = c.get_bytes("cbin_empty") else e { panic(e.message()) }
+        if cgot_e = cgbe {
+          t.check(cgot_e.size == 0, "client get_bytes empty roundtrip")
+        } else {
+          t.check(false, "client get_bytes empty unexpectedly nil")
+        }
+        t.check(is_ok(c.set_px_bytes("cbin_px", 5000, c_bin)), "client set_px_bytes")
+        t.check(!is_ok(c.set_px_bytes("cbin_px", 0, c_bin)), "client set_px_bytes rejects non-positive ttl")
+        t.check((c.set_px_nx_bytes("cbin_nx", 5000, c_bin) ?? false) == true, "client set_px_nx_bytes fresh")
+        t.check((c.set_px_nx_bytes("cbin_nx", 5000, c_bin) ?? true) == false, "client set_px_nx_bytes exists")
         t.check((c.pttl("nx_key") ?? 0) == 59000, "pttl")
         if ev = c.eval("return 42", ["k1"], ["a1"]) {
           t.check((ev.as_int() ?? 0) == 42, "eval")
@@ -784,6 +808,16 @@ lb.close()
             t.check(false, e.message())
           }
 
+          // Share const class ClusterClient across concurrent spawn tasks (commands + atomic pipeline)
+          cw1 = spawn { cc.get("bar") else _ { "" } }
+          cw2 = spawn { cc.get("foo") else _ { "" } }
+          cw3 = spawn {
+            if reps = cc.pipeline([["GET", "bar"], ["GET", "foo"]]) { reps.size } else _ { 0 }
+          }
+          t.check((cw1.join() ?? "") == "A:p1", "concurrent const ClusterClient get on A from spawn")
+          t.check((cw2.join() ?? "") == "B:val_b", "concurrent const ClusterClient get on B from spawn")
+          t.check((cw3.join() ?? 0) == 2, "concurrent const ClusterClient atomic pipeline from spawn")
+
           // Cluster error paths
           empty_cmd: Array(String) = []
           if _ = cc.command(empty_cmd) {
@@ -836,6 +870,17 @@ lb.close()
           } else e {
             t.check(e.message() == "cluster connection closed", "cluster pipe closed msg")
           }
+          empty_pipe: Array(Array(String)) = []
+          if _ = cc.pipeline(empty_pipe) {
+            t.check(false, "cluster empty pipe closed")
+          } else e {
+            t.check(e.message() == "cluster connection closed", "cluster empty pipe closed msg")
+          }
+          if _ = cc.command(empty_cmd) {
+            t.check(false, "cluster empty cmd closed")
+          } else e {
+            t.check(e.message() == "cluster connection closed", "cluster empty cmd closed msg")
+          }
         } else e {
           t.check(false, e.message())
         }
@@ -876,6 +921,30 @@ lb.close()
         t.check((pool.ping() ?? "") == "PONG", "pool ping")
         t.check(is_ok(pool.set("pk", "pv")), "pool set")
         t.check((pool.get("pk") ?? "") == "pv", "pool get")
+        raw_bin = Buf.new(4)
+        raw_bin.push_byte(0)
+        raw_bin.push_byte(255)
+        raw_bin.push_byte(1)
+        raw_bin.push_byte(42)
+        bin_bs = raw_bin.to_bytes()
+        t.check(is_ok(pool.set_bytes("pbin", bin_bs)), "pool set_bytes")
+        gb = pool.get_bytes("pbin") else e { panic(e.message()) }
+        if got_bs = gb {
+          t.check(got_bs.size == 4 && got_bs[0] == 0 && got_bs[1] == 255 && got_bs[3] == 42, "pool get_bytes roundtrip preserves raw bytes")
+        } else {
+          t.check(false, "pool get_bytes unexpectedly nil")
+        }
+        t.check(is_ok(pool.set_px_bytes("pbin_px", 5000, bin_bs)), "pool set_px_bytes")
+        t.check(!is_ok(pool.set_px_bytes("pbin_px", 0, bin_bs)), "pool set_px_bytes rejects non-positive ttl")
+        t.check((pool.set_px_nx_bytes("pbin_nx", 5000, bin_bs) ?? false) == true, "pool set_px_nx_bytes fresh")
+        t.check((pool.set_px_nx_bytes("pbin_nx", 5000, bin_bs) ?? true) == false, "pool set_px_nx_bytes exists")
+        t.check(is_ok(pool.set_bytes("pbin_empty", "".bytes)), "pool set_bytes empty")
+        gbe = pool.get_bytes("pbin_empty") else e { panic(e.message()) }
+        if got_empty = gbe {
+          t.check(got_empty.size == 0, "pool get_bytes empty roundtrip")
+        } else {
+          t.check(false, "pool get_bytes empty unexpectedly nil")
+        }
         t.check(is_ok(pool.set_ex("pk2", 10, "pv2")), "pool set_ex")
         t.check((pool.set_ex_nx("pnx", 10, "v1") ?? false) == true, "pool set_ex_nx fresh")
         t.check((pool.set_ex_nx("pnx", 10, "v2") ?? true) == false, "pool set_ex_nx exists")

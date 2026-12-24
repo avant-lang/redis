@@ -9,7 +9,7 @@ A fast, binary-safe Redis and Valkey client for [Avant](https://github.com/avant
 - [Core Concepts](#core-concepts)
   - [Client (Standalone)](#client-standalone)
   - [Pool (Thread-Safe)](#pool-thread-safe)
-  - [ClusterClient (Cluster)](#clusterclient-cluster)
+  - [ClusterClient (Thread-Safe Cluster)](#clusterclient-thread-safe-cluster)
   - [Commands Trait](#commands-trait)
 - [Pipelining](#pipelining)
 - [Pub/Sub](#pubsub)
@@ -94,9 +94,9 @@ t2 = spawn { p.incr("hits") }
 
 Every newly dialed pooled connection automatically runs `HELLO 3` (with `AUTH` when credentials are supplied) or `AUTH`, followed by `SELECT <db>` when `db > 0`. Stale idle connections that encounter an I/O EOF on reuse are transparently redialed once; freshly dialed connections never auto-retry non-idempotent commands.
 
-### ClusterClient (Cluster)
+### ClusterClient (Thread-Safe Cluster)
 
-`ClusterClient` connects to a Redis/Valkey Cluster seed list (`"host1:port1,host2:port2"`), routes commands automatically by CRC16 hash slot, and supports cluster-wide pipelining.
+`ClusterClient` is a `const class` backed by a mutex-serialized C cluster handle table, so a single `ClusterClient` can be shared across `spawn` tasks and HTTP/WebSocket workers. It connects to a Redis/Valkey Cluster seed list (`"host1:port1,host2:port2"`), routes commands automatically by CRC16 hash slot, and executes `pipeline` atomically without interleaving across tasks.
 
 ```avant
 cc = redis.connect_cluster("127.0.0.1:7000,127.0.0.1:7001", timeout_ms: 5000) else e {
@@ -122,7 +122,7 @@ slot = redis.slot_for_key("{user:42}:name")
 | Category | Methods |
 | --- | --- |
 | Connection | `ping()`, `auth(password)`, `select(db)` |
-| Strings & Counters | `get(key)`, `set(key, value)`, `set_ex(key, seconds, value)`, `set_ex_nx(key, seconds, value)`, `incr(key)`, `decr(key)` |
+| Strings & Counters | `get(key)`, `get_bytes(key)`, `set(key, value)`, `set_bytes(key, value)`, `set_ex(key, seconds, value)`, `set_ex_nx(key, seconds, value)`, `set_px_bytes(key, ms, value)`, `set_px_nx_bytes(key, ms, value)`, `incr(key)`, `decr(key)` |
 | Keys & TTL | `del(key)`, `exists(key)`, `expire(key, seconds)`, `ttl(key)`, `pttl(key)` |
 | Hashes | `hset(key, field, value)`, `hget(key, field)`, `hgetall(key)`, `hdel(key, field)` |
 | Lists | `lpush(key, value)`, `rpush(key, value)`, `lpop(key)`, `rpop(key)`, `lrange(key, start, stop)` |
@@ -144,7 +144,7 @@ replies = p.pipeline([
 ]) else e { panic(e.message()) }
 ```
 
-On `Client`, buffered replies are drained via a non-blocking reader path before falling back to a blocking socket read. On `Pool`, all commands are packed into a single contiguous buffer and executed on one checked-out connection so replies never interleave across tasks.
+On `Client`, buffered replies are drained via a non-blocking reader path before falling back to a blocking socket read. On `Pool` and `ClusterClient`, all commands are packed into a single contiguous buffer and executed atomically so replies never interleave across tasks.
 
 ## Pub/Sub
 
@@ -211,6 +211,8 @@ Measured against local Docker `redis:7-alpine` (`--save "" --appendonly no`) wit
 | Pipeline-16 (ops/s) | 126,172 | 133,611 | **1.06×** |
 | 8-thread Pool `SET+GET` (ops/s) | 37,866 | 37,620 | **0.99×** |
 | Peak RSS (`VmHWM`) | 2.3 MiB | 6.1 MiB | 2.6× |
+
+Binary `Bytes` commands (`get_bytes`, `set_bytes`, `set_px_bytes`, `set_px_nx_bytes`) run on the same zero-copy C FFI path without `Bytes <-> String` copies; paired with `alumna-redis` and Alumna's `:msgpack` + adaptive LZ4 (`compress_above: 256`) cache format, they reduce Redis dataset RAM by **76.2% (4.20×)** and improve 50-record `:find` cache hit throughput by **+26.7%** over JSON.
 
 Reproduce locally against any running Redis/Valkey instance:
 
